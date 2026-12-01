@@ -51,7 +51,7 @@ class TokenCounter:
             try:
                 return len(self._encoder.encode(text))
             except Exception as e:
-                logger.warning(f"Token encoding error: {e}, falling back to approximation")
+                logger.warning("Token encoding failed (%s), falling back to approximation", type(e).__name__)
 
         # Fallback: approximate token count (1 token ~= 4 characters for English/code)
         # For Russian text, this is less accurate but gives a rough estimate
@@ -73,6 +73,27 @@ class TokenCounter:
         # Approximate overhead: ~4 tokens per message
         message_overhead = 4
         return self.count_tokens(message) + message_overhead
+
+    def truncate_tokens(self, text: str, budget: int) -> str:
+        """Return text ending at a complete UTF-8 character within the token budget."""
+        if budget <= 0:
+            return ""
+        if self._encoder is not None:
+            try:
+                tokens = self._encoder.encode(text)
+                if len(tokens) <= budget:
+                    return text
+                for end in range(budget, 0, -1):
+                    prefix = self._encoder.decode(tokens[:end], errors="ignore")
+                    if text.startswith(prefix) and self.count_tokens(prefix) <= budget:
+                        return prefix
+                return ""
+            except Exception as error:
+                logger.warning("Token truncation failed (%s), falling back to approximation", type(error).__name__)
+
+        # Match the floor division used for approximate counts.
+        prefix = text[:budget * 4 + 3]
+        return prefix if self.count_tokens(prefix) <= budget else ""
 
 
 # Global singleton instance
@@ -98,3 +119,7 @@ def count_tokens(text: str) -> int:
         Number of tokens
     """
     return get_token_counter().count_tokens(text)
+
+
+def truncate_tokens(text: str, budget: int) -> str:
+    return get_token_counter().truncate_tokens(text, budget)

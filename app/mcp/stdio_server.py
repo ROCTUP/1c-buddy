@@ -22,6 +22,7 @@ from mcp.server.stdio import stdio_server
 from .. import __version__
 from ..config import Settings, get_settings
 from ..onec_models import ApiError
+from ..onec_protocol import public_error_status
 from .constants import MCP_SERVER_NAME
 from .exceptions import ToolInputError, ToolNotFoundError
 from .service import McpToolService
@@ -51,7 +52,13 @@ def _describe_api_error(error: ApiError) -> str:
     Never leaks the token, proxy credentials, the upstream response body or a
     traceback: only the class of failure.
     """
-    status = error.status_code
+    category = error.data.get("upstream_error_type")
+    if category in {
+        "budget_exceeded", "no_active_tariff", "conflict", "tool_unavailable",
+        "upstream_timeout", "invalid_stream", "parent_unavailable", "conversation_busy",
+    }:
+        return "Ошибка: " + error.message
+    status = public_error_status(error)
     if status in (401, 403):
         return (
             "Ошибка: 1C.ai отклонил запрос (нет доступа). "
@@ -109,8 +116,8 @@ def build_server(server_name: str = MCP_SERVER_NAME) -> Server:
         except ApiError as e:
             logger.warning("Upstream error for tool %s: status=%s", name, e.status_code)
             return _error_result(_describe_api_error(e))
-        except Exception:
-            logger.exception("Unexpected error while running tool %s", name)
+        except Exception as error:
+            logger.error("Unexpected MCP tool error (%s)", type(error).__name__)
             return _error_result("Непредвиденная ошибка при обращении к 1C.ai")
 
         return types.CallToolResult(

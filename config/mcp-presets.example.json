@@ -1,0 +1,12 @@
+{
+  "servers": [
+    {
+      "id": "mcp-toolkit",
+      "name": "MCP Toolkit",
+      "url": "http://127.0.0.1:6003/mcp",
+      "bearer_token": "",
+      "tools": ["get_metadata", "get_bsl_syntax_help"],
+      "enabled_by_default": true
+    }
+  ]
+}

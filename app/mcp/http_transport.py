@@ -1,10 +1,11 @@
 from __future__ import annotations
 
-import time
+import hmac
 import logging
 from typing import Any, Dict, Optional
 
-from fastapi import APIRouter, Request, Response
+import httpx
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.responses import JSONResponse
 
 logger = logging.getLogger(__name__)
@@ -24,8 +25,25 @@ from .session import McpSessionStore, validate_origin
 from .handlers import McpHandlers, ToolNotFoundError
 from .upstream_tools_client import McpUpstreamToolsClient
 from ..onec_models import ApiError
+from ..config import get_settings
+from ..http_client import trace_naparnik_error
+from ..request_observation import record_failure, record_mcp_method
+from ..request_trace import offer_client_json
 
-router = APIRouter()
+
+def _require_mcp_access(request: Request) -> None:
+    setting = get_settings().MCP_ACCESS_TOKEN
+    expected = setting.get_secret_value().strip() if setting else ""
+    if not expected:
+        return
+    parts = request.headers.get("authorization", "").split()
+    if len(parts) != 2 or parts[0].lower() != "bearer" or not hmac.compare_digest(
+        expected.encode("utf-8"), parts[1].encode("utf-8"),
+    ):
+        raise HTTPException(401, "Требуется токен доступа MCP.", headers={"WWW-Authenticate": "Bearer"})
+
+
+router = APIRouter(dependencies=[Depends(_require_mcp_access)])
 
 
 def _get_session_store(request: Request) -> McpSessionStore:
@@ -60,10 +78,11 @@ async def shutdown_mcp_state(app) -> None:
             await client.close()
             logger.info("MCP upstream client closed successfully")
         except Exception as e:
-            logger.error(f"Error closing MCP upstream client: {e}")
+            logger.error("Error closing MCP upstream client (%s)", type(e).__name__)
 
 
 def _jsonrpc_error(id_value: Any, code: int, message: str, data: Any = None, http_status: int = 200) -> JSONResponse:
+    record_failure()
     body = JsonRpcResponse(
         jsonrpc="2.0",
         id=id_value,
@@ -82,9 +101,9 @@ def _bad_request(message: str, data: Any = None) -> JSONResponse:
     return JSONResponse(status_code=400, content=body)
 
 
-def _api_error_data(err: ApiError) -> Dict[str, Any]:
+def _api_error_data(err: ApiError, *, is_public: bool) -> Dict[str, Any]:
     data: Dict[str, Any] = dict(err.data or {})
-    if err.status_code is not None and "upstream_status" not in data:
+    if not is_public and err.status_code is not None and "upstream_status" not in data:
         data["upstream_status"] = err.status_code
     if "detail" not in data:
         data["detail"] = str(err)
@@ -100,19 +119,19 @@ async def mcp_endpoint(request: Request, response: Response):
     # Parse JSON body
     try:
         payload: Dict[str, Any] = await request.json()
-        logger.debug(f"MCP request payload: {payload}")
         if not isinstance(payload, dict):
-            logger.debug(f"Payload is not dict: {type(payload)}, value: {payload}")
             return _bad_request("Request body must be a single JSON-RPC object (dict).")
-    except Exception as e:
-        logger.debug(f"Failed to parse JSON body: {e}")
+    except (ValueError, UnicodeError):
         return _bad_request("Invalid JSON.")
+    offer_client_json(payload)
 
     # Distinguish message types
     is_request = "method" in payload
     has_id = "id" in payload and payload.get("id") is not None
     is_notification = is_request and not has_id
     is_response_from_client = ("result" in payload or "error" in payload) and not is_request
+    if isinstance(payload.get("method"), str):
+        record_mcp_method(payload["method"])
 
     # Per spec: accept client notifications/responses with 202 and no body
     if is_response_from_client or (is_notification and payload.get("method") != "initialize"):
@@ -147,7 +166,6 @@ async def mcp_endpoint(request: Request, response: Response):
 
             # Transport headers
             response.headers["MCP-Session-Id"] = sess.session_id
-            logger.debug(f"Returning session ID: {sess.session_id} in MCP-Session-Id header")
 
             json_response = JSONResponse(
                 status_code=200,
@@ -159,7 +177,6 @@ async def mcp_endpoint(request: Request, response: Response):
         # Everything else requires a valid session
         session_id = request.headers.get("mcp-session-id")
         if not session_id:
-            logger.debug(f"Missing session ID for method {method}, headers: {dict(request.headers)}")
             return _bad_request("Missing Mcp-Session-Id header.")
 
         store = _get_session_store(request)
@@ -169,21 +186,16 @@ async def mcp_endpoint(request: Request, response: Response):
             return JSONResponse(status_code=404, content={"error": "Unknown or expired session"})
 
         # Dispatch methods
-        handlers = McpHandlers(_get_mcp_upstream_client(request), store)
+        client = _get_mcp_upstream_client(request)
+        is_public = client.settings.ONEC_AI_API_MODE == "public"
+        handlers = McpHandlers(client, store)
 
         if method == "initialized":
             if req_id is None:
                 # Notification acknowledged
                 return Response(status_code=202)
             # Per JSON-RPC, requests with id must get a response
-            return JSONResponse(
-                status_code=200,
-                content=JsonRpcResponse(
-                    jsonrpc="2.0",
-                    id=req_id,
-                    error=JsonRpcError(code=-32600, message="'initialized' must be sent as a notification"),
-                ).model_dump(exclude_none=True),
-            )
+            return _jsonrpc_error(req_id, -32600, "'initialized' must be sent as a notification")
 
         if method == "tools/list":
             try:
@@ -193,7 +205,9 @@ async def mcp_endpoint(request: Request, response: Response):
                     content=JsonRpcResponse(jsonrpc="2.0", id=req_id, result=result.model_dump()).model_dump(exclude_none=True),
                 )
             except ApiError as e:
-                return _jsonrpc_error(req_id, -32603, "Internal error", _api_error_data(e))
+                return _jsonrpc_error(
+                    req_id, -32603, "Internal error", _api_error_data(e, is_public=is_public),
+                )
             except Exception as e:
                 return _jsonrpc_error(req_id, -32603, "Internal error", {"detail": str(e)})
 
@@ -212,8 +226,12 @@ async def mcp_endpoint(request: Request, response: Response):
             except ToolNotFoundError:
                 return _jsonrpc_error(req_id, -32601, "Tool not found", {"name": params.name})
             except ApiError as e:
-                return _jsonrpc_error(req_id, -32603, "Internal error", _api_error_data(e))
+                return _jsonrpc_error(
+                    req_id, -32603, "Internal error", _api_error_data(e, is_public=is_public),
+                )
             except Exception as e:
+                if isinstance(e, httpx.RequestError):
+                    trace_naparnik_error(e)
                 return _jsonrpc_error(req_id, -32603, "Internal error", {"detail": str(e)})
 
         # Unknown method

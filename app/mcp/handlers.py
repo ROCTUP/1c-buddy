@@ -4,6 +4,7 @@ import logging
 from typing import Optional
 
 from .. import __version__
+from ..request_observation import record_failure
 from .constants import MCP_SERVER_NAME
 from .exceptions import ToolInputError, ToolNotFoundError
 from .models import (
@@ -63,6 +64,7 @@ class McpHandlers:
         except ToolInputError as e:
             # Input errors have always been an ordinary result carrying "Ошибка: ...",
             # not a JSON-RPC error. ToolNotFoundError and ApiError still propagate.
+            record_failure()
             return ToolsCallResult(content=[ToolsCallTextContent(text=e.message)])
 
         header = f"{result.title}:\n\n" if result.title else ""

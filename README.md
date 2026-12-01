@@ -1,6 +1,10 @@
 # 1C Buddy - Чат, MCP сервер и OpenAI совместимый API шлюз для общения с 1С:Напарник
 
-> ## ⚠️ Дисклеймер: используйте на свой страх и риск
+Для подключения к Напарнику доступны режимы `edt` и `public`. Новое API включается через `ONEC_AI_API_MODE=public`. [Настройка режимов и лимитов](README_FULL.md#переключение-api-напарника)
+
+**Публичный API 1С:Напарника** · [Официальная документация API](https://code.1c.ai/public-api/) · [Бета-тест и тарифы — письмо 1С №35186](https://1c.ru/news/info.jsp?id=35186)
+
+> ## ⚠️ Дисклеймер для режима EDT
 >
 > Проект обращается к API сервиса **1С:Напарник** (`code.1c.ai`) из стороннего клиента.
 > По [пользовательскому соглашению](https://code.1c.ai/user_agreement/?lang=ru) API
@@ -55,11 +59,23 @@
   - `fetch_its` - получение содержимого конкретного документа или раздела ИТС по `id`
   - `diff_1c_documentation_versions` - сравнение документации платформы между двумя версиями
 
-### 🚀 OpenAI-совместимый API
+### 🚀 OpenAI и Anthropic API
 - OpenAI-совместимый формат для `/v1/models` и `/v1/chat/completions`
+- OpenAI Responses, Anthropic Messages и вызовы инструментов в режиме Public
 - Потоковые и непотоковые ответы с поддержкой Server-Sent Events (SSE)
 - Стандартная аутентификация с Bearer токенами
 
+[Подключение Claude Code, ZCode, DeepSeek Harness и Kilo Code](AGENT_SETUP.md)
+
+### 🛠️ Панель администрирования
+
+- Статистика запросов чата, API и HTTP MCP с графиками запросов и токенов за выбранный период.
+- Журнал запросов с фильтрами и переходом к беседе. Запись управляется через `REQUEST_LOG_ENABLED`.
+- Просмотр бесед Напарника в текущем режиме EDT или Public и удаление по одной или группой.
+- Живая трассировка запросов между клиентом, шлюзом и Напарником.
+- Лимиты Напарника и заполненность контекста беседы в режиме Public.
+
+Для доступа к `/admin` задайте `ADMIN_TOKEN`. [Настройка доступа к админке](README_FULL.md#админка-и-доступ-к-http)
 
 ## Быстрый старт
 
@@ -73,14 +89,26 @@
    docker run -d --name 1c-buddy --restart unless-stopped -p 6002:6002 -e "ONEC_AI_TOKEN=<your_1c_ai_token>" roctup/1c-buddy 
    ```
    
-   Если нужен также OpenAI API шлюз:
+   Если нужен OpenAI API, сгенерируйте свой ключ и подставьте его вместо `<your_custom_api_key>`. [Команда для генерации ключа](README_FULL.md#конфигурация)
    
    ```bash
    docker pull roctup/1c-buddy
    
    docker run -d --name 1c-buddy --restart unless-stopped -p 6002:6002 -e "ONEC_AI_TOKEN=<your_1c_ai_token>" -e "OPENAI_COMPAT_API_KEY=<your_custom_api_key>" roctup/1c-buddy 
    ```
-   
+
+   Для Public API с вызовами инструментов OpenAI и Anthropic Messages запустите контейнер с именованным томом для состояния вызовов.
+
+   ```bash
+   docker run -d --name 1c-buddy --restart unless-stopped -p 6002:6002 \
+     -e "ONEC_AI_TOKEN=<your_1c_ai_token>" \
+     -e "OPENAI_COMPAT_API_KEY=<your_custom_api_key>" \
+     -e "ONEC_AI_API_MODE=public" \
+     --mount type=volume,source=buddy-data,target=/app/data \
+     roctup/1c-buddy
+   ```
+
+   При пересоздании контейнера подключите тот же том. В штатном Docker Compose том настроен автоматически.
 
 3. **Начните общение:**
    - Веб-интерфейс чата: http://localhost:6002/chat
@@ -175,7 +203,7 @@ python3 -m venv .venv
 
 Опции: `--host` (по умолчанию `0.0.0.0`), `--port` (`6002`), `--log-level`, `--reload`.
 
-> ⚠️ По умолчанию сервис слушает `0.0.0.0`, а чат и `/mcp` **не имеют встроенной аутентификации**. Не выставляйте порт в недоверенную сеть; для локальной работы используйте `--host 127.0.0.1`. Маршруты `/v1/*` монтируются только при заданном `OPENAI_COMPAT_API_KEY`.
+Чат и HTTP MCP открыты по умолчанию. При необходимости задайте отдельные `CHAT_ACCESS_TOKEN` и `MCP_ACCESS_TOKEN`. Для доступа к журналу, статистике и беседам под `/admin` задайте `ADMIN_TOKEN`. Маршруты `/v1/*` монтируются при заданном `OPENAI_COMPAT_API_KEY`. [Настройки доступа](README_FULL.md#админка-и-доступ-к-http)
 
 ### MCP через stdio для Codex / IDE
 
@@ -212,7 +240,7 @@ startup_timeout_sec = 30
 
 [mcp_servers.onec-buddy.env]
 ONEC_AI_UI_LANGUAGE = "russian"
-ONEC_AI_TIMEOUT = "30"
+ONEC_AI_TIMEOUT = "60"
 MCP_TOOL_CALL_MODE = "direct"
 ```
 
@@ -224,7 +252,7 @@ startup_timeout_sec = 30
 
 [mcp_servers.onec-buddy.env]
 ONEC_AI_UI_LANGUAGE = "russian"
-ONEC_AI_TIMEOUT = "30"
+ONEC_AI_TIMEOUT = "60"
 MCP_TOOL_CALL_MODE = "direct"
 ```
 

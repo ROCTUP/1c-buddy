@@ -10,5 +10,10 @@ services:
       - .env
     ports:
       - "6002:6002"
+    volumes:
+      - "./config:/app/config:ro"
+      - "buddy-data:/app/data"
     restart: unless-stopped
-    
+
+volumes:
+  buddy-data:

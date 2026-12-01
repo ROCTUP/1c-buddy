@@ -1,0 +1,274 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <base href="/admin/">
+  <title>1C Buddy · Админка</title>
+  <link rel="stylesheet" href="shared/styles.css">
+  <link rel="stylesheet" href="static/admin.css">
+  <script defer src="shared/markdown.js"></script>
+  <script defer src="shared/bsl.js"></script>
+  <script defer src="shared/xml.js"></script>
+  <script defer src="static/admin.js"></script>
+</head>
+<body class="admin">
+  <header class="admin-top">
+    <h1>1C Buddy <span>Админка</span></h1>
+    <nav aria-label="Разделы админки">
+      <button type="button" class="view-button selected" data-view="stats" aria-current="page">Статистика</button>
+      <button type="button" class="view-button" data-view="requests">Запросы</button>
+      <button type="button" class="view-button" data-view="conversations">Беседы</button>
+      <button type="button" class="view-button" data-view="trace">Трассировка</button>
+    </nav>
+    <div class="top-end"><span id="mode-indicator"></span><a href="../chat" target="_blank" rel="noopener">Открыть чат</a></div>
+  </header>
+  <main class="admin-layout">
+    <div class="admin-workspace">
+      <div id="request-log-controls">
+        <p id="request-log-status" class="admin-status" role="status" hidden>Запись новых запросов выключена.</p>
+        <form id="period-form" class="period-controls">
+          <div class="period-presets" aria-label="Период">
+            <button type="button" data-hours="1">Час</button>
+            <button type="button" data-hours="24">24 часа</button>
+            <button type="button" data-hours="720">30 дней</button>
+          </div>
+          <div class="period-field">
+            <label for="period-start">С</label>
+            <div class="period-input">
+              <input id="period-start" type="text" placeholder="дд.мм.гггг чч:мм:сс" autocomplete="off" spellcheck="false" required>
+              <button type="button" class="period-picker-toggle" data-period-target="period-start" popovertarget="period-picker"
+                      aria-haspopup="dialog" aria-expanded="false" aria-label="Выбрать начало периода" title="Выбрать начало периода">
+                <span class="period-calendar-icon" aria-hidden="true"></span>
+              </button>
+            </div>
+          </div>
+          <div class="period-field">
+            <label for="period-end">По</label>
+            <div class="period-input">
+              <input id="period-end" type="text" placeholder="дд.мм.гггг чч:мм:сс" autocomplete="off" spellcheck="false" required>
+              <button type="button" class="period-picker-toggle" data-period-target="period-end" popovertarget="period-picker"
+                      aria-haspopup="dialog" aria-expanded="false" aria-label="Выбрать конец периода" title="Выбрать конец периода">
+                <span class="period-calendar-icon" aria-hidden="true"></span>
+              </button>
+            </div>
+          </div>
+          <button type="submit">Применить</button>
+        </form>
+      </div>
+
+      <section id="view-stats">
+        <p id="stats-status" class="admin-status" role="status" hidden></p>
+        <div id="stats-cards" class="stat-cards"></div>
+        <div class="chart-grid">
+          <section class="admin-panel chart-panel">
+            <div class="panel-heading chart-heading">
+              <h2>Запросы по времени</h2>
+              <div class="chart-mode" role="group" aria-label="Вид графика запросов" data-chart="request-chart">
+                <button type="button" class="selected" data-chart-type="line" aria-pressed="true" aria-label="Линейный график" title="Линии">
+                  <span class="chart-icon chart-icon-line" aria-hidden="true"></span>
+                </button>
+                <button type="button" data-chart-type="bars" aria-pressed="false" aria-label="Столбчатый график" title="Столбцы">
+                  <span class="chart-icon chart-icon-bars" aria-hidden="true"></span>
+                </button>
+              </div>
+            </div>
+            <div id="request-legend" class="chart-legend"></div>
+            <div class="chart-plot">
+              <canvas id="request-chart" role="img" aria-label="Число запросов чата, API и MCP по времени"></canvas>
+            </div>
+          </section>
+          <section class="admin-panel chart-panel">
+            <div class="panel-heading chart-heading">
+              <h2>Токены по времени</h2>
+              <div class="chart-mode" role="group" aria-label="Вид графика токенов" data-chart="token-chart">
+                <button type="button" class="selected" data-chart-type="line" aria-pressed="true" aria-label="Линейный график" title="Линии">
+                  <span class="chart-icon chart-icon-line" aria-hidden="true"></span>
+                </button>
+                <button type="button" data-chart-type="bars" aria-pressed="false" aria-label="Столбчатый график" title="Столбцы">
+                  <span class="chart-icon chart-icon-bars" aria-hidden="true"></span>
+                </button>
+              </div>
+            </div>
+            <div id="token-legend" class="chart-legend"></div>
+            <div class="chart-plot">
+              <canvas id="token-chart" role="img" aria-label="Измеренные Напарником входные, выходные токены и токены размышления по времени"></canvas>
+            </div>
+          </section>
+        </div>
+        <p id="stats-retention" class="fine-print"></p>
+        <section class="admin-panel budget">
+          <div class="panel-heading">
+            <h2>Лимиты Напарника</h2>
+            <button type="button" id="budget-refresh">Обновить</button>
+          </div>
+          <p id="budget-status" class="admin-status" role="status" hidden></p>
+          <div id="budget-windows"></div>
+        </section>
+      </section>
+
+      <section id="view-requests" hidden>
+        <form id="request-filters" class="admin-panel request-filters">
+          <div class="request-filter">
+            <label id="filter-channel-label" for="filter-channel">Канал</label>
+            <select id="filter-channel" name="channel">
+              <option value="">Все</option>
+              <option value="chat">Чат</option>
+              <option value="api">API</option>
+              <option value="mcp">MCP</option>
+            </select>
+          </div>
+          <div class="request-filter">
+            <label id="filter-mode-label" for="filter-mode">Режим</label>
+            <select id="filter-mode" name="upstream_mode">
+              <option value="">Все</option>
+              <option value="edt">EDT</option>
+              <option value="public">Public</option>
+            </select>
+          </div>
+          <div class="request-filter">
+            <label id="filter-protocol-label" for="filter-protocol">Протокол</label>
+            <select id="filter-protocol" name="protocol">
+              <option value="">Все</option>
+              <option value="openai">Chat Completions</option>
+              <option value="anthropic">Anthropic</option>
+              <option value="responses">Responses</option>
+            </select>
+          </div>
+          <label>Операция <input name="operation" placeholder="tools/call"></label>
+          <label>Инструмент MCP <input name="tool" placeholder="ask_1c_ai"></label>
+          <label>IP <input name="client_ip" placeholder="192.0.2.1"></label>
+          <label>HTTP-статус <input name="http_status" type="number" min="100" max="599"></label>
+          <div class="request-filter">
+            <label id="filter-outcome-label" for="filter-outcome">Итог</label>
+            <select id="filter-outcome" name="outcome">
+              <option value="">Все</option>
+              <option value="ok">Успех</option>
+              <option value="http_error">Ошибка HTTP</option>
+              <option value="operation_error">Ошибка операции</option>
+              <option value="cancelled">Отменён</option>
+              <option value="incomplete">Незавершён</option>
+            </select>
+          </div>
+          <label class="filter-conversation">UUID беседы <input name="conversation_id"></label>
+          <div class="filter-actions"><button type="submit" class="primary">Найти</button><button type="reset">Сбросить</button></div>
+        </form>
+        <p id="requests-status" class="admin-status" role="status" hidden></p>
+        <div class="admin-panel table-wrap" tabindex="0" aria-label="Таблица запросов">
+          <table>
+            <thead><tr><th>Время / длительность</th><th>Канал / операция</th><th>IP</th><th>Режим</th><th>HTTP / итог</th><th>Вход</th><th>Выход</th><th>Размышление</th><th>Контекст / окно</th><th>Беседа</th></tr></thead>
+            <tbody id="request-rows"></tbody>
+          </table>
+        </div>
+        <nav id="requests-pagination" class="pagination" aria-label="Страницы запросов" hidden></nav>
+      </section>
+
+      <section id="view-conversations" hidden>
+        <div class="conversation-controls">
+          <button id="conversations-refresh" type="button">Обновить список</button>
+          <button id="conversations-delete" type="button" class="danger" disabled>Удалить выбранные</button>
+        </div>
+        <p id="conversations-status" class="admin-status" role="status" hidden></p>
+        <div id="delete-status" class="admin-status" role="status" hidden></div>
+        <div class="admin-panel table-wrap" tabindex="0" aria-label="Таблица бесед">
+          <table>
+            <thead><tr><th><input type="checkbox" id="select-page" aria-label="Выбрать обычные беседы на странице"></th><th>Беседа</th><th>Последняя активность</th><th>Тип</th></tr></thead>
+            <tbody id="conversation-rows"></tbody>
+          </table>
+        </div>
+        <nav id="conversations-pagination" class="pagination" aria-label="Страницы бесед" hidden></nav>
+      </section>
+
+      <section id="view-trace" hidden>
+        <form id="trace-form" class="admin-panel trace-controls">
+          <fieldset id="trace-filters" class="request-filters" aria-label="Фильтры трассировки">
+            <div class="request-filter">
+              <label id="trace-channel-label" for="trace-channel">Канал</label>
+              <select id="trace-channel" name="channel">
+                <option value="">Все</option>
+                <option value="chat">Чат</option>
+                <option value="api">API</option>
+                <option value="mcp">MCP</option>
+              </select>
+            </div>
+            <div class="request-filter">
+              <label id="trace-protocol-label" for="trace-protocol">Протокол</label>
+              <select id="trace-protocol" name="protocol">
+                <option value="">Все</option>
+                <option value="openai">Chat Completions</option>
+                <option value="anthropic">Anthropic</option>
+                <option value="responses">Responses</option>
+              </select>
+            </div>
+            <label>UUID беседы <input id="trace-conversation" name="conversation_id" placeholder="Все беседы" spellcheck="false" autocomplete="off"></label>
+            <label class="trace-body-toggle" title="Показывает JSON и SSE запросов по выбранным фильтрам">
+              <input id="trace-details" name="details" type="checkbox" value="true"> Содержимое пакетов
+            </label>
+          </fieldset>
+          <div class="trace-actions">
+            <button type="submit" id="trace-start" class="primary">Начать</button>
+            <button type="button" id="trace-stop" disabled>Остановить</button>
+            <span id="trace-state" role="status">Трассировка выключена</span>
+            <span id="trace-loss" role="status" hidden></span>
+          </div>
+        </form>
+        <div id="trace-rows" aria-label="Запросы трассировки"></div>
+      </section>
+    </div>
+    <aside id="conversation-pane" class="admin-panel conversation-pane" aria-label="Содержимое беседы" hidden>
+      <div class="pane-head">
+        <div class="pane-heading">
+          <h2 id="conversation-title">Беседа</h2>
+          <div class="conversation-meta">
+            <code id="conversation-uuid"></code>
+            <span id="conversation-context" class="conversation-context" tabindex="0" aria-describedby="conversation-context-tooltip" hidden></span>
+            <span id="conversation-context-tooltip" class="conversation-context-tooltip" role="tooltip"></span>
+          </div>
+        </div>
+        <button id="close-conversation" type="button" title="Закрыть беседу" aria-label="Закрыть беседу">×</button>
+      </div>
+      <div id="conversation-content" class="conversation-content" tabindex="0"></div>
+    </aside>
+  </main>
+  <div id="period-picker" class="admin-panel period-picker" role="dialog" aria-label="Выбор даты и времени" popover>
+    <form id="period-picker-form">
+      <div class="period-picker-heading">
+        <button id="period-picker-previous" type="button" class="pagination-arrow" data-direction="previous"
+                aria-label="Предыдущий месяц" title="Предыдущий месяц">
+          <span class="pagination-chevron" aria-hidden="true"></span>
+        </button>
+        <h2 id="period-picker-month" aria-live="polite"></h2>
+        <button id="period-picker-next" type="button" class="pagination-arrow" data-direction="next"
+                aria-label="Следующий месяц" title="Следующий месяц">
+          <span class="pagination-chevron" aria-hidden="true"></span>
+        </button>
+      </div>
+      <div class="period-picker-weekdays" aria-hidden="true">
+        <span>Пн</span><span>Вт</span><span>Ср</span><span>Чт</span><span>Пт</span><span>Сб</span><span>Вс</span>
+      </div>
+      <div id="period-picker-days" class="period-picker-days" role="group" aria-labelledby="period-picker-month"></div>
+      <div class="period-picker-time" role="group" aria-label="Время">
+        <label>Часы <input type="text" inputmode="numeric" maxlength="2" autocomplete="off"></label>
+        <label>Минуты <input type="text" inputmode="numeric" maxlength="2" autocomplete="off"></label>
+        <label>Секунды <input type="text" inputmode="numeric" maxlength="2" autocomplete="off"></label>
+      </div>
+      <p id="period-picker-error" class="admin-status" role="status" hidden></p>
+      <div class="period-picker-actions">
+        <button id="period-picker-today" type="button">Сегодня</button>
+        <button type="submit" class="primary">Выбрать</button>
+      </div>
+    </form>
+  </div>
+  <dialog id="conversations-delete-dialog" class="admin-panel delete-confirmation"
+          aria-labelledby="conversations-delete-title" aria-describedby="conversations-delete-description">
+    <form method="dialog">
+      <h2 id="conversations-delete-title"></h2>
+      <p id="conversations-delete-description"></p>
+      <div class="delete-confirmation-actions">
+        <button type="submit" value="cancel" autofocus>Отмена</button>
+        <button type="submit" value="delete" class="danger">Удалить</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

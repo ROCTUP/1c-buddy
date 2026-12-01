@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Awaitable, Callable, Dict, List, Optional
 
 from ..config import Settings
+from ..request_observation import record_mcp_tool
 from ..streaming import sanitize_text
 from ..text_utils import prepare_message_for_upstream
 from .exceptions import ToolInputError, ToolNotFoundError
@@ -66,6 +67,7 @@ class McpToolService:
     async def execute(self, tool_name: str, arguments: Dict[str, Any]) -> ToolExecutionResult:
         settings = self.settings
         definition = self._find_definition(tool_name, settings)
+        record_mcp_tool(definition.name)
         args = validate_arguments(
             definition.input_schema, arguments or {}, tool_name=definition.name
         )

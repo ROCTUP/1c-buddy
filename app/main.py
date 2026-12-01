@@ -1,23 +1,38 @@
 """FastAPI entrypoint for OpenAI-compatible gateway to 1C.ai"""
 
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 import logging
 import os
 import sys
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import RedirectResponse
+from fastapi.responses import JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 from fastapi.exceptions import RequestValidationError
 from fastapi.exception_handlers import request_validation_exception_handler
+from starlette._utils import get_route_path
 
 from . import __version__
-from .routes_openai import router as openai_router
+from .agent_api import invalid_request, request_id
+from .agent_continuations import open_agent_continuations
+from .agent_replay import TurnReplayDeliveryMiddleware
+from .agent_state import AGENT_STATE_PATH, AgentStorageError
+from .admin.router import STATIC_DIR as ADMIN_STATIC_DIR, router as admin_router
+from .routes_openai import openai_agent_error, public_router as public_conversation_router, router as openai_router
+from .routes_anthropic import anthropic_error, router as anthropic_router
+from .routes_responses import router as responses_router
 from .mcp.http_transport import router as mcp_router, shutdown_mcp_state
-from .chat.router import router as chat_router
+from .chat.router import chat_mcp_list_tools, chat_stream, router as chat_router
+from .browser_access import BrowserAccessMiddleware
+from .conversation_actions import reconcile_deletions
 from .config import get_settings
 from .http_client import env_proxy_configured
+from .onec_client import OneCApiClient
+from .request_journal import RequestJournal, RequestJournalMiddleware
+from .request_trace import TraceHub
+from . import request_journal
+from .transport_logging import install_request_metadata_filters
 
 # Configure logging
 log_level = os.getenv("LOG_LEVEL", "INFO").upper()
@@ -30,6 +45,7 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+install_request_metadata_filters()
 
 
 @asynccontextmanager
@@ -39,6 +55,7 @@ async def lifespan(app: FastAPI):
 
     # Debug logging for OpenAI API status
     settings = get_settings()
+    logger.info("1C.ai upstream API mode: %s", settings.ONEC_AI_API_MODE)
     if logger.isEnabledFor(logging.DEBUG):
         logger.debug(f"OpenAI-compatible API: {'enabled' if settings.OPENAI_COMPAT_API_KEY else 'disabled (OPENAI_COMPAT_API_KEY not set)'}")
 
@@ -52,21 +69,57 @@ async def lifespan(app: FastAPI):
     if env_proxy_configured():
         logger.info("Outgoing proxy configured (environment or system settings)")
 
-    # app.state.onec_client is created lazily in routes
-    yield
-    # on shutdown
-    logger.info("Shutting down gateway")
-    client = getattr(app.state, "onec_client", None)
-    if client:
-        try:
-            # Close underlying HTTP client to 1C.ai
-            await client.close()
-            logger.info("HTTP client closed successfully")
-        except Exception as e:
-            logger.error(f"Error closing HTTP client: {e}")
-    await shutdown_mcp_state(app)
+    try:
+        async with AsyncExitStack() as resources:
+            upstream_token = settings.ONEC_AI_TOKEN.strip()
+            parts = upstream_token.split(None, 1)
+            app.state.request_trace = TraceHub((
+                upstream_token, parts[1] if len(parts) == 2 and parts[0].lower() == "bearer" else "",
+                settings.OPENAI_COMPAT_API_KEY or "",
+                *(item.get_secret_value().strip() for item in
+                  (settings.ADMIN_TOKEN, settings.CHAT_ACCESS_TOKEN, settings.MCP_ACCESS_TOKEN) if item),
+            ))
+            app.state.request_journal = await resources.enter_async_context(
+                RequestJournal(request_journal.REQUEST_LOG_PATH, settings.REQUEST_LOG_RETENTION_DAYS).opened(),
+            )
+            client = getattr(app.state, "onec_client", None)
+            if client is None:
+                client = app.state.onec_client = OneCApiClient(settings)
+            if settings.public_agent_api_enabled:
+                assert client.public is not None
+                try:
+                    app.state.agent_continuations = await resources.enter_async_context(
+                        open_agent_continuations(client.public, AGENT_STATE_PATH),
+                    )
+                except AgentStorageError as error:
+                    raise RuntimeError(
+                        f"Не удалось открыть или восстановить {AGENT_STATE_PATH} ({error.reason})."
+                    ) from None
+            await reconcile_deletions(app, client, settings.ONEC_AI_API_MODE)
+            yield
+    finally:
+        logger.info("Shutting down gateway")
+        app.state.request_trace = None
+        app.state.request_journal = None
+        app.state.agent_continuations = None
+        client = getattr(app.state, "onec_client", None)
+        app.state.onec_client = None
+        if client is not None:
+            try:
+                await client.close()
+                logger.info("HTTP client closed successfully")
+            except Exception as error:
+                logger.error("Error closing HTTP client (%s)", type(error).__name__)
+        await shutdown_mcp_state(app)
 
-app = FastAPI(
+class GatewayApplication(FastAPI):
+    def build_middleware_stack(self):
+        # Starlette's 500 handler sends its response from outside the registered
+        # middleware. Observe that send as well as normal route responses.
+        return RequestJournalMiddleware(super().build_middleware_stack())
+
+
+app = GatewayApplication(
     title="Service Gateway for code.1c.ai",
     version=__version__,
     description="Exposes endpoints backed by code.1c.ai",
@@ -82,106 +135,38 @@ app.add_middleware(
     allow_credentials=False,
 )
 
-# Debug middleware to log requests and responses for /v1/chat/completions
-@app.middleware("http")
-async def log_request_response_middleware(request: Request, call_next):
-    try:
-        if request.method == "POST" and request.url.path == "/v1/chat/completions":
-            # Log request
-            body = await request.body()
+app.add_middleware(BrowserAccessMiddleware)
+app.add_middleware(TurnReplayDeliveryMiddleware)
 
-            if logger.isEnabledFor(logging.DEBUG):
-                # Detailed logging: headers + body
-                # Redact sensitive headers
-                headers = {k.lower(): v for k, v in request.headers.items()}
-                if "authorization" in headers:
-                    token = headers["authorization"] or ""
-                    parts = token.split()
-                    headers["authorization"] = (parts[0] + " ****") if len(parts) > 1 else "****"
-                if "cookie" in headers:
-                    headers["cookie"] = "<redacted>"
-
-                # Truncate long bodies
-                preview = body.decode("utf-8", errors="replace")
-                max_len = get_settings().LOG_REQUEST_BODY_MAX_LENGTH
-                if len(preview) > max_len:
-                    preview = preview[:max_len] + "...(truncated)"
-
-                logger.debug(
-                    "Incoming POST %s - headers=%s body=%s",
-                    request.url.path,
-                    headers,
-                    preview,
-                )
-            else:
-                # Simple logging: just path
-                logger.info("Incoming POST %s", request.url.path)
-
-            # Process request
-            response = await call_next(request)
-
-            # Log response
-            if logger.isEnabledFor(logging.DEBUG):
-                # Read response body
-                response_body = b""
-                async for chunk in response.body_iterator:
-                    response_body += chunk
-
-                # Redact sensitive response headers
-                resp_headers = {k.lower(): v for k, v in response.headers.items()}
-                if "set-cookie" in resp_headers:
-                    resp_headers["set-cookie"] = "<redacted>"
-
-                # Truncate long response bodies
-                resp_preview = response_body.decode("utf-8", errors="replace")
-                max_len = get_settings().LOG_REQUEST_BODY_MAX_LENGTH
-                if len(resp_preview) > max_len:
-                    resp_preview = resp_preview[:max_len] + "...(truncated)"
-
-                logger.debug(
-                    "Response for POST %s - status=%s headers=%s body=%s",
-                    request.url.path,
-                    response.status_code,
-                    resp_headers,
-                    resp_preview,
-                )
-
-                # Recreate response with body
-                return Response(
-                    content=response_body,
-                    status_code=response.status_code,
-                    headers=dict(response.headers),
-                    media_type=response.media_type,
-                )
-            else:
-                # Simple logging: just status
-                logger.info("Response for POST %s - status=%s", request.url.path, response.status_code)
-                return response
-
-    except Exception as e:
-        logger.warning(f"Request/response middleware failed: {e}")
-
-    return await call_next(request)
-
-# Detailed 422 logging while delegating to default handler
+# Keep validation diagnostics independent of the request body.
 @app.exception_handler(RequestValidationError)
 async def handle_validation_exception(request: Request, exc: RequestValidationError):
-    try:
-        body = await request.body()
-        body_preview = body.decode("utf-8", errors="replace")
-        max_len = get_settings().LOG_REQUEST_BODY_MAX_LENGTH
-        if len(body_preview) > max_len:
-            body_preview = body_preview[:max_len] + "...(truncated)"
-    except Exception:
-        body_preview = "<unavailable>"
-
-    logger.warning(
-        "422 validation error on %s %s: errors=%s body=%s",
-        request.method,
-        str(request.url),
-        exc.errors(),
-        body_preview,
-    )
+    path = get_route_path(request.scope)
+    if path in ("/v1/chat/completions", "/v1/messages"):
+        errors = exc.errors()
+        detail = max(errors, key=lambda item: len(item.get("loc", ())), default={}) if path == "/v1/messages" else (
+            errors[0] if errors else {}
+        )
+        identifiers = detail.get("loc", ())
+        param = identifiers[1] if len(identifiers) > 1 and isinstance(identifiers[1], str) else None
+        if path == "/v1/messages" and param == "messages":
+            for key in identifiers[2:]:
+                if isinstance(key, int):
+                    param += f"[{key}]"
+                elif key in ("content", "role", "type", "text", "name", "id", "input", "tool_use_id", "is_error"):
+                    param += f".{key}"
+        error = invalid_request("Некорректный запрос." if param is None else f"Некорректное поле {param}.", param)
+        logger.info("Validation error on %s request_id=%s", path, request_id(request))
+        if path == "/v1/messages":
+            return anthropic_error(error, request_id(request))
+        return openai_agent_error(error)
+    endpoint = request.scope.get("endpoint")
+    if path.startswith("/admin/") or endpoint in (chat_mcp_list_tools, chat_stream):
+        return JSONResponse(
+            {"message": "Неверные параметры запроса."}, status_code=422,
+            headers={"Cache-Control": "no-store", "Referrer-Policy": "no-referrer"},
+        )
+    logger.warning("422 validation error on %s %s", request.method, path)
     return await request_validation_exception_handler(request, exc)
 
 # Mount OpenAI-compatible routes only if API key is configured
@@ -189,6 +174,11 @@ settings = get_settings()
 if settings.OPENAI_COMPAT_API_KEY:
     app.include_router(openai_router)
     logger.info("OpenAI-compatible API routes mounted")
+    if settings.public_agent_api_enabled:
+        app.include_router(public_conversation_router)
+        app.include_router(anthropic_router)
+        app.include_router(responses_router)
+        logger.info("Anthropic Messages and OpenAI Responses API routes mounted")
 else:
     logger.debug("OpenAI-compatible API routes disabled (OPENAI_COMPAT_API_KEY not set)")
 
@@ -201,12 +191,15 @@ app.mount(
 # Mount Chat routes
 app.include_router(chat_router)
 
+app.mount("/admin/static", StaticFiles(directory=ADMIN_STATIC_DIR), name="admin-static")
+app.include_router(admin_router)
+
 # Mount MCP Streamable HTTP endpoint
 app.include_router(mcp_router)
 
 @app.get("/", include_in_schema=False)
-async def root():
-    return RedirectResponse(url="/chat", status_code=307)
+async def root(request: Request):
+    return RedirectResponse(url=request.scope.get("root_path", "").rstrip("/") + "/chat", status_code=307)
 
 @app.get("/health")
 async def health():

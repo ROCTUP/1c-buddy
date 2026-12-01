@@ -21,6 +21,7 @@ classifiers = [
 # stdio is the base mode, so the MCP SDK is a hard dependency here — unlike the
 # full 1c-buddy distribution, where it sits behind the [stdio] extra.
 dependencies = [
+    "anyio>=3.6.2,<5",
     "httpx>=0.27,<1",
     "pydantic>=2.6,<3",
     "pydantic-settings>=2.2,<3",
@@ -70,8 +71,14 @@ packages = ["src/onec_buddy_mcp"]
 "../app/config.py" = "app/config.py"
 "../app/http_client.py" = "app/http_client.py"
 "../app/onec_models.py" = "app/onec_models.py"
+"../app/onec_protocol.py" = "app/onec_protocol.py"
+"../app/onec_public.py" = "app/onec_public.py"
+"../app/request_observation.py" = "app/request_observation.py"
+"../app/request_trace.py" = "app/request_trace.py"
+"../app/transport_logging.py" = "app/transport_logging.py"
 "../app/streaming.py" = "app/streaming.py"
 "../app/text_utils.py" = "app/text_utils.py"
+"../app/token_usage.py" = "app/token_usage.py"
 "../app/mcp/__init__.py" = "app/mcp/__init__.py"
 "../app/mcp/constants.py" = "app/mcp/constants.py"
 "../app/mcp/exceptions.py" = "app/mcp/exceptions.py"

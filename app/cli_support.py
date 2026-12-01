@@ -136,16 +136,18 @@ def run_guarded(dispatch: Callable[[], int], prog: str) -> int:
             raise
         validation_error = find_validation_error(e)
         if validation_error is not None:
+            errors = validation_error.errors(include_input=False)
             missing = [
                 ".".join(str(part) for part in err["loc"])
-                for err in validation_error.errors()
+                for err in errors
                 if err["type"] == "missing"
             ]
-            detail = (
-                f"не заданы обязательные переменные окружения: {', '.join(missing)}"
-                if missing
-                else "проверьте переменные окружения"
-            )
+            if any(err["loc"] == ("ONEC_AI_API_MODE",) for err in errors):
+                detail = "ONEC_AI_API_MODE должен быть edt или public"
+            elif missing:
+                detail = f"не заданы обязательные переменные окружения: {', '.join(missing)}"
+            else:
+                detail = "проверьте переменные окружения"
             print(f"Ошибка конфигурации: {detail}", file=sys.stderr)
             return EXIT_USAGE
         print(f"Не удалось запустить {prog}: {type(e).__name__}", file=sys.stderr)

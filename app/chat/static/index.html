@@ -5,7 +5,8 @@
     <title>Чат с 1С:Напарник</title>
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="dark light" />
-    <link rel="icon" type="image/png" href="/chat/static/buddy_small.png">
+    <base href="/chat/">
+    <link rel="icon" type="image/png" href="static/buddy_small.png">
     <!--
       Apply the stored theme before the stylesheet is parsed, otherwise a
       light-theme user gets a dark flash on every page load. Dark is the
@@ -21,7 +22,7 @@
         document.documentElement.setAttribute("data-theme", theme);
       })();
     </script>
-    <link href="/chat/static/styles.css" rel="stylesheet" />
+    <link href="static/styles.css" rel="stylesheet" />
   </head>
   <body>
     <div class="app-container">
@@ -48,7 +49,7 @@
           <div class="brand">
             <button id="mobile-toggle-sidebar" class="mobile-toggle-btn" title="Показать беседы">☰</button>
             <button id="desktop-toggle-sidebar" class="desktop-toggle-btn" title="Показать беседы">▶</button>
-            <img src="/chat/static/buddy_small.png" alt="logo" class="logo" />
+            <img src="static/buddy_small.png" alt="logo" class="logo" />
             <h1>Чат с 1С:Напарник</h1>
           </div>
           <div class="controls">
@@ -210,27 +211,34 @@
             <textarea id="workspace-instructions-input" class="settings-textarea" rows="10"></textarea>
           </section>
           <section id="settings-tab-mcp" class="settings-panel">
-            <div class="settings-disabled" id="mcp-disabled" hidden>Пользовательские MCP-серверы отключены на сервере.</div>
-            <div class="mcp-server-form">
-              <input id="mcp-server-name" type="text" placeholder="server_name" pattern="[A-Za-z][A-Za-z0-9_-]*" title="Латиница, цифры, _ и -. Первый символ — буква." />
-              <input id="mcp-server-url" type="url" placeholder="http://192.168.0.1:6003/mcp" />
-              <button id="mcp-add-server-btn" class="settings-action-primary"><span class="settings-btn-icon">＋</span> Добавить</button>
+            <div id="mcp-presets" hidden>
+              <div class="settings-label">Преднастроенные серверы</div>
+              <div id="mcp-presets-list" class="mcp-servers-list"></div>
             </div>
-            <div id="mcp-server-form-error" class="settings-inline-error" hidden></div>
-            <div id="mcp-servers-list" class="mcp-servers-list"></div>
-            <div class="mcp-mapping">
-              <div class="settings-label">Активные инструменты</div>
-              <div class="mcp-active-tool-row">
-                <select id="mcp-active-tool-select"></select>
-                <div id="mcp-active-tool-name" class="settings-hint"></div>
+            <div class="settings-disabled" id="mcp-disabled" hidden>Пользовательские MCP-серверы отключены на сервере.</div>
+            <div id="mcp-personal">
+              <div class="mcp-server-form">
+                <input id="mcp-server-name" type="text" placeholder="server_name" pattern="[A-Za-z][A-Za-z0-9_-]*" title="Латиница, цифры, _ и -. Первый символ — буква." />
+                <input id="mcp-server-url" type="url" placeholder="http://192.168.0.1:6003/mcp" />
+                <button id="mcp-add-server-btn" class="settings-action-primary"><span class="settings-btn-icon">＋</span> Добавить</button>
+                <input id="mcp-server-token" type="password" autocomplete="new-password" placeholder="Bearer-токен (необязательно)" aria-label="Bearer-токен" />
               </div>
-              <div class="mcp-active-tool-row">
-                <select id="mcp-active-find-tool-select"></select>
-                <div id="mcp-active-find-tool-name" class="settings-hint"></div>
-              </div>
-              <div id="mcp-active-tool-error" class="settings-inline-error settings-inline-error-dismissible" hidden>
-                <span id="mcp-active-tool-error-text"></span>
-                <button id="mcp-active-tool-error-close" type="button" class="settings-inline-error-close" title="Закрыть" aria-label="Закрыть">×</button>
+              <div id="mcp-server-form-error" class="settings-inline-error" hidden></div>
+              <div id="mcp-servers-list" class="mcp-servers-list"></div>
+              <div class="mcp-mapping" id="mcp-mapping">
+                <div class="settings-label">Активные инструменты</div>
+                <div class="mcp-active-tool-row">
+                  <select id="mcp-active-tool-select"></select>
+                  <div id="mcp-active-tool-name" class="settings-hint"></div>
+                </div>
+                <div class="mcp-active-tool-row">
+                  <select id="mcp-active-find-tool-select"></select>
+                  <div id="mcp-active-find-tool-name" class="settings-hint"></div>
+                </div>
+                <div id="mcp-active-tool-error" class="settings-inline-error settings-inline-error-dismissible" hidden>
+                  <span id="mcp-active-tool-error-text"></span>
+                  <button id="mcp-active-tool-error-close" type="button" class="settings-inline-error-close" title="Закрыть" aria-label="Закрыть">×</button>
+                </div>
               </div>
             </div>
           </section>
@@ -249,13 +257,14 @@
       </div>
     </div>
 
-    <script src="/chat/static/conversations.js"></script>
-    <script src="/chat/static/markdown.js"></script>
-    <script src="/chat/static/bsl.js"></script>
-    <script src="/chat/static/xml.js"></script>
-    <script src="/chat/static/code-folding.js"></script>
-    <script src="/chat/static/mermaid.min.js"></script>
-    <script src="/chat/static/dom-to-image-more.min.js"></script>
-    <script src="/chat/static/app.js"></script>
+    <script src="static/conversations.js"></script>
+    <script src="static/markdown.js"></script>
+    <script src="static/bsl.js"></script>
+    <script src="static/xml.js"></script>
+    <script src="static/code-folding.js"></script>
+    <script src="static/mermaid.min.js"></script>
+    <script src="static/dom-to-image-more.min.js"></script>
+    <script src="static/mcp-settings.js"></script>
+    <script src="static/app.js"></script>
   </body>
 </html>

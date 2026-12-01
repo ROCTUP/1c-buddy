@@ -1,14 +1,13 @@
 import logging
-import traceback
-from typing import Optional
 
 from fastapi.responses import JSONResponse
 from .onec_models import ApiError
+from .onec_protocol import public_error_status
 
 logger = logging.getLogger(__name__)
 
 
-def error_response(message: str, err_type: str, status_code: int, code: Optional[int] = None) -> JSONResponse:
+def error_response(message: str, err_type: str, status_code: int, code: int | str | None = None) -> JSONResponse:
     return JSONResponse(
         status_code=status_code,
         content={
@@ -26,11 +25,13 @@ def map_api_error(err: ApiError) -> JSONResponse:
     sc = err.status_code
 
     # Log API errors at warning level (expected errors from upstream)
-    logger.warning(
-        f"API error: {err.message} (status_code={sc})",
-        extra={"status_code": sc, "error_type": type(err).__name__}
-    )
+    logger.warning("API error: status=%s (%s)", sc, type(err).__name__)
 
+    category = err.data.get("upstream_error_type")
+    if category:
+        sc = public_error_status(err)
+        status = sc if sc is not None and (400 <= sc < 500 or sc == 504) else 502
+        return error_response(err.message, category, status, category)
     if sc in (401, 403):
         return error_response(err.message, "authentication_error", 401)
     if sc == 429:
@@ -41,17 +42,8 @@ def map_api_error(err: ApiError) -> JSONResponse:
 
 
 def map_generic_error(err: Exception) -> JSONResponse:
-    """Map unexpected exceptions to 500 error with detailed logging."""
-    # Log full exception details for debugging
-    logger.error(
-        f"Unexpected error: {type(err).__name__}: {str(err)}",
-        exc_info=True,
-        extra={
-            "error_type": type(err).__name__,
-            "error_message": str(err),
-            "traceback": traceback.format_exc(),
-        }
-    )
+    """Map unexpected exceptions to a generic 500 response."""
+    logger.error("Unexpected request error (%s)", type(err).__name__)
 
     # Avoid leaking internal details to client
     return error_response("Internal server error", "internal_error", 500)

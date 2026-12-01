@@ -2,8 +2,11 @@
  * Conversations Manager - manages multiple chat conversations with isolated contexts
  */
 (() => {
-  const CONVERSATIONS_KEY = "onec_conversations_list";
+  const LEGACY_CONVERSATIONS_KEY = "onec_conversations_list";
+  const CONVERSATION_KEY_PREFIX = "onec_conversation_meta_";
   const ACTIVE_CONV_KEY = "onec_active_conversation";
+  const WRITE_DATABASE = "onec_chat_conversation_writes";
+  const WRITE_STORE = "writes";
 
   // Generate unique ID for conversations
   function generateId() {
@@ -16,6 +19,28 @@
     const cleaned = firstMessage.trim();
     if (cleaned.length <= 50) return cleaned;
     return cleaned.substring(0, 47) + "...";
+  }
+
+  function sameApiState(conversation, expected) {
+    // In public mode the echoed user UUID identifies the turn, even while its parent is null.
+    return conversation.conversation_id === expected.conversation_id &&
+      conversation.api_mode === expected.api_mode &&
+      conversation.last_user_message_uuid === expected.last_user_message_uuid &&
+      ((conversation.api_mode === "public" && Boolean(expected.last_user_message_uuid)) ||
+        conversation.parent_uuid === expected.parent_uuid);
+  }
+
+  function openWriteDatabase() {
+    return new Promise(resolve => {
+      try {
+        const request = indexedDB.open(WRITE_DATABASE, 1);
+        request.onupgradeneeded = () => request.result.createObjectStore(WRITE_STORE);
+        request.onsuccess = () => resolve(request.result);
+        request.onerror = () => resolve(null);
+      } catch (_) {
+        resolve(null);
+      }
+    });
   }
 
   // Format relative time (e.g., "5 мин назад", "Вчера")
@@ -39,41 +64,62 @@
 
   class ConversationsManager {
     constructor() {
-      this.conversations = this.loadConversations();
       this.activeId = localStorage.getItem(ACTIVE_CONV_KEY);
-
-      // If no conversations exist, create a default one
-      if (this.conversations.length === 0) {
-        const defaultConv = this.createConversation();
-        this.activeId = defaultConv.id;
-      }
-
-      // If active conversation doesn't exist, set to first one
-      if (!this.activeId || !this.conversations.find(c => c.id === this.activeId)) {
-        this.activeId = this.conversations[0]?.id || null;
+      if (!this.getActive()) {
+        this.activeId = (this.getAll()[0] || this.createConversation()).id;
       }
     }
 
-    // Load all conversations from localStorage
-    loadConversations() {
+    loadLegacyConversations() {
       try {
-        const data = localStorage.getItem(CONVERSATIONS_KEY);
+        const data = localStorage.getItem(LEGACY_CONVERSATIONS_KEY);
         if (!data) return [];
         const parsed = JSON.parse(data);
-        return Array.isArray(parsed) ? parsed : [];
+        return Array.isArray(parsed) ? parsed.filter(item => item && typeof item.id === "string") : [];
       } catch (e) {
         console.error("Failed to load conversations:", e);
         return [];
       }
     }
 
-    // Save conversations to localStorage
-    saveConversations() {
+    saveConversation(conversation) {
       try {
-        localStorage.setItem(CONVERSATIONS_KEY, JSON.stringify(this.conversations));
+        localStorage.setItem(CONVERSATION_KEY_PREFIX + conversation.id, JSON.stringify(conversation));
       } catch (e) {
-        console.error("Failed to save conversations:", e);
+        console.error("Failed to save conversation:", e);
       }
+    }
+
+    updateConversation(conversationId, update, expected) {
+      return this.withWriteLock(() => {
+        const conv = this.getById(conversationId);
+        if (!conv || (expected && !sameApiState(conv, expected))) return;
+        update(conv);
+        this.saveConversation(conv);
+        return conv;
+      });
+    }
+
+    async withWriteLock(write) {
+      const database = await (this.writeDatabase ??= openWriteDatabase());
+      if (!database) return write();
+      // One readwrite transaction at a time can enter this store across tabs,
+      // including when the chat is served over HTTP outside localhost.
+      return new Promise((resolve, reject) => {
+        const transaction = database.transaction(WRITE_STORE, "readwrite");
+        const gate = transaction.objectStore(WRITE_STORE).get("lock");
+        let result;
+        gate.onsuccess = () => {
+          try {
+            result = write();
+          } catch (error) {
+            reject(error);
+            transaction.abort();
+          }
+        };
+        transaction.oncomplete = () => resolve(result);
+        transaction.onabort = () => reject(transaction.error || new Error("Не удалось сохранить беседу."));
+      });
     }
 
     // Get history key for a specific conversation
@@ -96,14 +142,13 @@
     }
 
     // Save history for a specific conversation
-    saveHistory(conversationId, history) {
+    async saveHistory(conversationId, historyOrUpdate, expected) {
       try {
-        const key = this.getHistoryKey(conversationId);
-        localStorage.setItem(key, JSON.stringify(history));
-
-        // Update conversation metadata
-        const conv = this.conversations.find(c => c.id === conversationId);
-        if (conv) {
+        await this.updateConversation(conversationId, conv => {
+          const history = typeof historyOrUpdate === "function"
+            ? historyOrUpdate(this.loadHistory(conversationId))
+            : historyOrUpdate;
+          localStorage.setItem(this.getHistoryKey(conversationId), JSON.stringify(history));
           conv.updated_at = Date.now();
           conv.message_count = history.length;
 
@@ -114,9 +159,7 @@
               conv.title = generateTitle(firstUserMsg.text);
             }
           }
-
-          this.saveConversations();
-        }
+        }, expected);
       } catch (e) {
         console.error("Failed to save history:", e);
       }
@@ -133,31 +176,46 @@
         conversation_id: null  // Will be set when first message is sent to API
       };
 
-      this.conversations.unshift(conv); // Add to beginning
-      this.saveConversations();
+      this.saveConversation(conv);
       return conv;
     }
 
-    // Delete a conversation
-    deleteConversation(conversationId) {
-      const index = this.conversations.findIndex(c => c.id === conversationId);
-      if (index === -1) return false;
-
-      // Remove from list
-      this.conversations.splice(index, 1);
-      this.saveConversations();
-
-      // Remove history and file viewer state
+    removeConversationData(conversationId) {
       try {
+        const key = CONVERSATION_KEY_PREFIX + conversationId;
+        const legacy = this.loadLegacyConversations();
+        const remaining = legacy.filter(conv => conv.id !== conversationId);
+        if (remaining.length < legacy.length) {
+          // Keep a tombstone in case a concurrent deletion writes an older legacy list.
+          localStorage.setItem(key, "null");
+          localStorage.setItem(LEGACY_CONVERSATIONS_KEY, JSON.stringify(remaining));
+        } else {
+          localStorage.removeItem(key);
+        }
         localStorage.removeItem(this.getHistoryKey(conversationId));
         localStorage.removeItem(this.getFileViewerStateKey(conversationId));
       } catch (e) {
         console.error("Failed to delete conversation data:", e);
       }
+    }
+
+    // Delete a conversation
+    async deleteConversation(conversationId, capture = null) {
+      return this.withWriteLock(() => {
+        const conversation = this.getById(conversationId);
+        const deleted = this.deleteStoredConversation(conversationId);
+        if (deleted && capture) capture(conversation);
+        return deleted;
+      });
+    }
+
+    deleteStoredConversation(conversationId) {
+      if (!this.getById(conversationId)) return false;
+      this.removeConversationData(conversationId);
 
       // If we deleted the active conversation, switch to another one
       if (this.activeId === conversationId) {
-        this.activeId = this.conversations[0]?.id || null;
+        this.activeId = this.getAll()[0]?.id || null;
         if (this.activeId) {
           localStorage.setItem(ACTIVE_CONV_KEY, this.activeId);
         } else {
@@ -173,8 +231,7 @@
 
     // Set active conversation
     setActive(conversationId) {
-      const conv = this.conversations.find(c => c.id === conversationId);
-      if (!conv) return false;
+      if (!this.getById(conversationId)) return false;
 
       this.activeId = conversationId;
       localStorage.setItem(ACTIVE_CONV_KEY, conversationId);
@@ -183,37 +240,73 @@
 
     // Get active conversation
     getActive() {
-      return this.conversations.find(c => c.id === this.activeId);
+      return this.getById(this.activeId);
     }
 
     // Get all conversations sorted by updated_at
     getAll() {
-      return [...this.conversations].sort((a, b) => b.updated_at - a.updated_at);
+      const byId = new Map(this.loadLegacyConversations().map(conv => [conv.id, conv]));
+      for (let index = 0; index < localStorage.length; index++) {
+        const key = localStorage.key(index);
+        if (!key?.startsWith(CONVERSATION_KEY_PREFIX)) continue;
+        const id = key.slice(CONVERSATION_KEY_PREFIX.length);
+        const stored = localStorage.getItem(key);
+        if (stored === null) continue;
+        try {
+          const conv = JSON.parse(stored);
+          if (conv) byId.set(id, conv);
+          else byId.delete(id);
+        } catch (e) {
+          console.error("Failed to load conversation:", e);
+        }
+      }
+      return [...byId.values()].sort((a, b) => b.updated_at - a.updated_at);
     }
 
     // Update conversation's API conversation_id (from backend)
-    updateApiConversationId(localId, apiConversationId) {
-      const conv = this.conversations.find(c => c.id === localId);
-      if (conv) {
+    updateApiConversationId(localId, apiConversationId, mode, expected, deletionKey) {
+      return this.updateConversation(localId, conv => {
+        if (!apiConversationId || conv.conversation_id !== apiConversationId || (conv.api_mode || "edt") !== mode) {
+          delete conv.parent_uuid;
+          delete conv.last_user_message_uuid;
+          delete conv.deletion_key;
+        }
         conv.conversation_id = apiConversationId;
-        this.saveConversations();
-      }
+        conv.api_mode = mode;
+        if (typeof deletionKey === "string" && deletionKey) conv.deletion_key = deletionKey;
+      }, expected);
+    }
+
+    acceptApiMessage(localId, messageUuid, expected) {
+      return this.updateConversation(localId, conv => {
+        conv.last_user_message_uuid = messageUuid;
+        conv.parent_uuid = null;
+      }, expected);
+    }
+
+    updateApiParent(localId, parentUuid, expected) {
+      return this.updateConversation(localId, conv => {
+        conv.parent_uuid = parentUuid;
+      }, expected);
     }
 
     // Rename conversation
-    renameConversation(conversationId, newTitle) {
-      const conv = this.conversations.find(c => c.id === conversationId);
-      if (conv) {
+    async renameConversation(conversationId, newTitle) {
+      return Boolean(await this.updateConversation(conversationId, conv => {
         conv.title = newTitle.trim() || "Новая беседа";
-        this.saveConversations();
-        return true;
-      }
-      return false;
+      }));
     }
 
     // Get conversation by ID
     getById(conversationId) {
-      return this.conversations.find(c => c.id === conversationId);
+      if (!conversationId) return;
+      try {
+        const stored = localStorage.getItem(CONVERSATION_KEY_PREFIX + conversationId);
+        if (stored !== null) return JSON.parse(stored) || undefined;
+        return this.loadLegacyConversations().find(c => c.id === conversationId);
+      } catch (e) {
+        console.error("Failed to load conversation:", e);
+      }
     }
 
     // Get file viewer state key for a specific conversation
@@ -248,23 +341,27 @@
       }
     }
 
-    // Clear all conversations (for debugging)
-    clearAll() {
-      this.conversations.forEach(conv => {
-        try {
-          localStorage.removeItem(this.getHistoryKey(conv.id));
-          localStorage.removeItem(this.getFileViewerStateKey(conv.id));
-        } catch (e) {
-          console.error("Failed to delete conversation data:", e);
-        }
+    resetConversation(conversationId, mode) {
+      return this.updateConversation(conversationId, conv => {
+        localStorage.removeItem(this.getHistoryKey(conversationId));
+        conv.updated_at = Date.now();
+        conv.message_count = 0;
+        conv.conversation_id = null;
+        delete conv.deletion_key;
+        conv.api_mode = mode;
+        delete conv.last_user_message_uuid;
+        delete conv.parent_uuid;
       });
-      this.conversations = [];
-      this.saveConversations();
-      localStorage.removeItem(ACTIVE_CONV_KEY);
+    }
 
-      // Create a new default conversation
-      const newConv = this.createConversation();
-      this.activeId = newConv.id;
+    clearAll() {
+      return this.withWriteLock(() => {
+        const conversations = this.getAll();
+        localStorage.removeItem(LEGACY_CONVERSATIONS_KEY);
+        conversations.forEach(conv => this.removeConversationData(conv.id));
+        localStorage.removeItem(ACTIVE_CONV_KEY);
+        this.activeId = this.createConversation().id;
+      });
     }
   }
 

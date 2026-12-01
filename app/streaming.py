@@ -4,8 +4,8 @@ import json
 import logging
 import time
 import unicodedata
-import re
-from typing import AsyncGenerator, Dict, Any, Optional
+from collections.abc import Awaitable, Callable
+from typing import AsyncGenerator, AsyncIterator, Dict, Any, Optional
 
 logger = logging.getLogger(__name__)
 
@@ -102,6 +102,7 @@ def _chunk_payload(
     delta_role: Optional[str] = None,
     delta_reasoning: Optional[str] = None,
     finish_reason: Optional[str] = None,
+    delta_tool_calls: list[dict[str, Any]] | None = None,
 ) -> Dict[str, Any]:
     delta: Dict[str, Any] = {}
     if delta_role is not None:
@@ -110,6 +111,8 @@ def _chunk_payload(
         delta["content"] = delta_content
     if delta_reasoning is not None:
         delta["reasoning_content"] = delta_reasoning
+    if delta_tool_calls is not None:
+        delta["tool_calls"] = delta_tool_calls
 
     return {
         "id": chunk_id,
@@ -134,222 +137,105 @@ def _sse_done() -> bytes:
     return b"data: [DONE]\n\n"
 
 
-def _ensure_wellformed_operations(text: str) -> str:
-    """
-    Best-effort fix for partially truncated XML-like tool blocks expected by KiloCode:
-      <ask_followup_question>, <follow_up>, <suggest>, <attempt_completion>, <result>, <question>
-    If the upstream stopped mid-stream, close any missing end-tags so the client parser doesn't fail.
-    Idempotent: if tags are already balanced, text is returned unchanged.
-    """
-    try:
-        if not isinstance(text, str):
-            return text
-
-        # Only attempt fixes when we see our operations tags
-        if all(t not in text for t in ("<ask_followup_question", "<attempt_completion", "<suggest>", "<follow_up>", "<question>", "<result>")):
-            return text
-
-        def fix_tag(name: str, s: str) -> str:
-            open_count = len(re.findall(rf"<{name}\b", s))
-            close_count = len(re.findall(rf"</{name}>", s))
-            if close_count < open_count:
-                s = s + ("</" + name + ">") * (open_count - close_count)
-            return s
-
-        # Close inner tags first, then outer containers
-        text = fix_tag("suggest", text)
-        text = fix_tag("question", text)
-        text = fix_tag("result", text)
-        text = fix_tag("follow_up", text)
-        text = fix_tag("ask_followup_question", text)
-        text = fix_tag("attempt_completion", text)
-
-        return text
-    except Exception:
-        # Be conservative on any error
-        return text
-
-
-def _ensure_openai_tool_contract(text: str) -> str:
-    """
-    Ensure the stream contains exactly one tool block expected by KiloCode client.
-    - If text already contains XML tags (tools), return as-is.
-    - Otherwise, wrap the entire text into a single attempt_completion with CDATA to avoid XML parse errors.
-    """
-    try:
-        if not isinstance(text, str):
-            return "<attempt_completion><result><![CDATA[]]></result></attempt_completion>"
-        stripped = text.strip()
-        if not stripped:
-            return "<attempt_completion><result><![CDATA[]]></result></attempt_completion>"
-        # Check if text contains ANY XML tags (indication of tool blocks or pseudo-XML)
-        if re.search(r"<\w+[\s/>]", stripped):
-            return text
-        return _wrap_attempt_completion(text)
-    except Exception:
-        return text
-
-def _escape_cdata(s: str) -> str:
-    """
-    CDATA cannot contain the sequence ']]>'.
-    Replace any ']]>' with a safe split that closes and reopens CDATA.
-    """
-    return (s or "").replace("]]>", "]]]]><![CDATA[>")
-
-def _wrap_attempt_completion(body: str) -> str:
-    """
-    Wrap arbitrary text into a single attempt_completion tool block using CDATA.
-    """
-    safe = _escape_cdata(body or "")
-    return f"<attempt_completion><result><![CDATA[{safe}]]></result></attempt_completion>"
-
-
 async def openai_stream_from_upstream(
     model: str,
-    upstream: AsyncGenerator[Dict[str, Any], None],
+    upstream: AsyncIterator[Dict[str, Any]],
     request_id: str,
-    kilocode_mode: bool = False,
+    authoritative: bool = False,
+    complete: Callable[[str | None, list[tuple[str, str]], dict[str, int]], Awaitable[None]] | None = None,
+    final_usage: Callable[[dict[str, int], str, str], dict[str, Any]] | None = None,
 ) -> AsyncGenerator[bytes, None]:
-    """
-    Bridge upstream SSE ('text' = full_so_far, 'finished' flag) into OpenAI chat.completion.chunk stream.
-
-    Behavior:
-    - Always emit initial role delta.
-    - If kilocode_mode=True: buffer entire text and send a single final delta after XML fixing/wrapping.
-    - If kilocode_mode=False: emit incremental content deltas as the upstream grows (like OpenAI).
-    """
+    """Format the existing text stream as OpenAI chat completion chunks."""
     created = int(time.time())
+    parent = None
+    measured = {}
+    blocks: list[tuple[str, str]] = []
+
+    def chunk(**values: Any) -> bytes:
+        payload = _chunk_payload(chunk_id=request_id, model=model, created=created, **values)
+        if final_usage is not None:
+            payload["usage"] = None
+        return _sse_encode(payload)
+
+    def content_chunk(text: str) -> bytes:
+        if complete is not None or final_usage is not None:
+            blocks.append(("text", text))
+        return chunk(delta_content=text)
+
     # Initial assistant role chunk (per OpenAI)
-    yield _sse_encode(
-        _chunk_payload(
-            chunk_id=request_id,
-            model=model,
-            created=created,
-            delta_role="assistant",
-        )
-    )
+    yield chunk(delta_role="assistant")
 
-    if kilocode_mode:
-        # KiloCode VSCode compatibility: buffer to avoid partial XML blocks mid-stream
-        full_raw = ""
-        async for update in upstream:
-            raw_text = update.get("text") or ""
-            if raw_text:
-                full_raw = raw_text  # upstream provides cumulative text
-            if bool(update.get("finished")):
-                break
+    # Standard OpenAI clients: emit incremental deltas
+    prev_raw = ""
+    async for update in upstream:
+        # --- Tool call аннотация (вариант B: markdown в контент-поток) ---
+        if "tool_call" in update:
+            annotation = format_openai_tool_call_annotation(update["tool_call"])
+            yield content_chunk(annotation)
+            continue
 
-        final_text = sanitize_text(full_raw)
-        # Fix incomplete tool-XML if any, and guarantee single block
-        final_text = _ensure_wellformed_operations(final_text)
-        final_text = _ensure_openai_tool_contract(final_text)
+        # --- Tool result аннотация ---
+        if "tool_result" in update:
+            annotation = format_openai_tool_result_annotation(update["tool_result"])
+            yield content_chunk(annotation)
+            continue
 
-        if final_text:
-            yield _sse_encode(
-                _chunk_payload(
-                    chunk_id=request_id,
-                    model=model,
-                    created=created,
-                    delta_content=final_text,
-                )
-            )
-    else:
-        # Standard OpenAI clients: emit incremental deltas
-        prev_raw = ""
-        async for update in upstream:
-            # --- Tool call аннотация (вариант B: markdown в контент-поток) ---
-            if "tool_call" in update and not kilocode_mode:
-                annotation = format_openai_tool_call_annotation(update["tool_call"])
-                yield _sse_encode(
-                    _chunk_payload(
-                        chunk_id=request_id,
-                        model=model,
-                        created=created,
-                        delta_content=annotation,
-                    )
-                )
-                continue
+        if "tool_followup" in update:
+            annotation = format_openai_tool_followup_annotation(update["tool_followup"])
+            if annotation:
+                yield content_chunk(annotation)
+            continue
 
-            # --- Tool result аннотация ---
-            if "tool_result" in update and not kilocode_mode:
-                annotation = format_openai_tool_result_annotation(update["tool_result"])
-                yield _sse_encode(
-                    _chunk_payload(
-                        chunk_id=request_id,
-                        model=model,
-                        created=created,
-                        delta_content=annotation,
-                    )
-                )
-                continue
+        raw_text = update.get("text") or ""
+        finished = bool(update.get("finished"))
+        reasoning_key = "committed_reasoning" if authoritative else "reasoning_delta"
+        reasoning_delta = update.get(reasoning_key) or ""
 
-            if "tool_followup" in update and not kilocode_mode:
-                annotation = format_openai_tool_followup_annotation(update["tool_followup"])
-                if annotation:
-                    yield _sse_encode(
-                        _chunk_payload(
-                            chunk_id=request_id,
-                            model=model,
-                            created=created,
-                            delta_content=annotation,
-                        )
-                    )
-                continue
+        # Emit reasoning chunk before content (standard clients ignore unknown fields)
+        if reasoning_delta:
+            if complete is not None or final_usage is not None:
+                blocks.append(("thinking", reasoning_delta))
+            yield chunk(delta_reasoning=reasoning_delta)
 
-            raw_text = update.get("text") or ""
-            finished = bool(update.get("finished"))
-            reasoning_delta = update.get("reasoning_delta") or ""
+        delta_raw = ""
+        if authoritative:
+            delta_raw = update.get("committed_text") or ""
+        elif raw_text:
+            if not prev_raw:
+                delta_raw = raw_text
+            elif raw_text.startswith(prev_raw):
+                delta_raw = raw_text[len(prev_raw):]
+            else:
+                max_overlap = min(len(prev_raw), len(raw_text))
+                overlap = 0
+                for i in range(max_overlap, 0, -1):
+                    if prev_raw[-i:] == raw_text[:i]:
+                        overlap = i
+                        break
+                delta_raw = raw_text[overlap:]
 
-            # Emit reasoning chunk before content (standard clients ignore unknown fields)
-            if reasoning_delta:
-                yield _sse_encode(
-                    _chunk_payload(
-                        chunk_id=request_id,
-                        model=model,
-                        created=created,
-                        delta_reasoning=reasoning_delta,
-                    )
-                )
+            prev_raw = raw_text
 
-            if raw_text:
-                if not prev_raw:
-                    delta_raw = raw_text
-                elif raw_text.startswith(prev_raw):
-                    delta_raw = raw_text[len(prev_raw):]
-                else:
-                    max_overlap = min(len(prev_raw), len(raw_text))
-                    overlap = 0
-                    for i in range(max_overlap, 0, -1):
-                        if prev_raw[-i:] == raw_text[:i]:
-                            overlap = i
-                            break
-                    delta_raw = raw_text[overlap:]
+        delta = sanitize_text(delta_raw)
+        if delta:
+            yield content_chunk(delta)
 
-                prev_raw = raw_text
+        if finished:
+            parent = update.get("message_id")
+            measured = update.get("usage", {})
+            break
 
-                delta = sanitize_text(delta_raw)
-                if delta:
-                    yield _sse_encode(
-                        _chunk_payload(
-                            chunk_id=request_id,
-                            model=model,
-                            created=created,
-                            delta_content=delta,
-                        )
-                    )
-
-            if finished:
-                break
-
+    if complete is not None:
+        await complete(parent, blocks, measured)
     # Final control chunk with finish reason and empty delta
-    yield _sse_encode(
-        _chunk_payload(
-            chunk_id=request_id,
-            model=model,
-            created=created,
-            finish_reason="stop",
-        )
-    )
+    yield chunk(finish_reason="stop")
+    if final_usage is not None:
+        payload = _chunk_payload(chunk_id=request_id, model=model, created=created)
+        payload["choices"] = []
+        text = "".join(part for kind, part in blocks if kind == "text")
+        reasoning = "".join(part for kind, part in blocks if kind == "thinking")
+        payload["usage"] = final_usage(measured, text, reasoning)
+        yield _sse_encode(payload)
 
     # Stream terminator
     yield _sse_done()

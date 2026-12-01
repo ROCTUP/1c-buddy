@@ -8,25 +8,31 @@ from typing import Optional, AsyncGenerator, Dict, Any
 
 import httpx
 
+from .request_observation import record_conversation, record_failure, record_incomplete, record_upstream_event
+from .token_usage import read_measurement
+
 from .config import get_settings, Settings
-from .http_client import create_async_http_client
+from .http_client import create_async_http_client, naparnik_trace_hooks, trace_naparnik_confirm, trace_naparnik_error, trace_naparnik_packet
 from .onec_models import (
-    ConversationRequest,
     ConversationResponse,
-    MessageRequest,
     MessageChunk,
     ConversationSession,
     ApiError,
     ToolResultItem,
     ToolResultRequest,
 )
+from .onec_protocol import OneCProtocol
+from .onec_public import PublicConversations
 from .chat_custom_tools import (
     INSTRUCTION_CARRIER_NAME,
     MCP_FIND_MAPPING_TOOL_NAME,
     MCP_MAPPING_TOOL_NAME,
+    PUBLIC_INSTRUCTION_CARRIER_NAME,
+    McpRequestError,
     McpToolSnapshot,
     call_mcp_tool,
     mcp_result_to_text,
+    redact_mcp_secret,
 )
 
 logger = logging.getLogger(__name__)
@@ -37,7 +43,7 @@ class OneCApiClient:
 
     def __init__(self, settings: Optional[Settings] = None):
         self.settings: Settings = settings or get_settings()
-        self.base_url = self.settings.ONEC_AI_BASE_URL.rstrip("/")
+        self.protocol = OneCProtocol(self.settings)
         self.sessions: Dict[str, ConversationSession] = {}
 
         # Create async HTTP client
@@ -50,21 +56,12 @@ class OneCApiClient:
                 write=self.settings.ONEC_AI_TIMEOUT,
                 pool=self.settings.ONEC_AI_TIMEOUT,
             ),
-            headers={
-                "Accept": "*/*",
-                "Accept-Charset": "ISO-8859-1,utf-8;q=0.7,*;q=0.7",
-                "Accept-Encoding": "gzip, inflate",
-                "Accept-Language": "en-us;q=0.8,en;q=0.7",
-                "Authorization": self.settings.ONEC_AI_TOKEN,
-                "Content-Type": "application/json",
-                "Origin": self.settings.ONEC_AI_BASE_URL,
-                "Referer": f"{self.settings.ONEC_AI_BASE_URL}/chat/",
-                "Sec-Fetch-Dest": "empty",
-                "Sec-Fetch-Mode": "cors",
-                "Sec-Fetch-Site": "same-origin",
-                "Session-Id": "",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/620.1 (KHTML, like Gecko) JavaFX/17 Version/18.4 Safari/620.1",
-            },
+            headers=self.protocol.headers(),
+            event_hooks=naparnik_trace_hooks(),
+        )
+        self.public = (
+            PublicConversations(self.client, self.protocol, self.sessions)
+            if self.protocol.is_public else None
         )
 
     async def create_conversation(
@@ -72,31 +69,14 @@ class OneCApiClient:
         programming_language: Optional[str] = None,
     ) -> str:
         """Create a new conversation and track it in sessions."""
+        if self.public is not None:
+            return await self.public.create(programming_language)
         try:
-            request_data = ConversationRequest(
-                is_chat=True,
-                skill_name="custom",
-                ui_language=self.settings.ONEC_AI_UI_LANGUAGE,
-                programming_language=programming_language
-                or self.settings.ONEC_AI_PROGRAMMING_LANGUAGE,
-            )
-
-            url = f"{self.base_url}/chat_api/v1/conversations/"
-            payload = request_data.model_dump()
+            url = self.protocol.conversations_url()
+            payload = self.protocol.conversation_payload(programming_language)
             request_headers = {"Session-Id": ""}
 
-            if logger.isEnabledFor(logging.DEBUG):
-                # Redact sensitive headers for logging
-                safe_headers = {k: ("****" if k.lower() == "authorization" else v)
-                               for k, v in {**self.client.headers, **request_headers}.items()}
-                logger.debug(
-                    "Creating conversation at %s - headers=%s payload=%s",
-                    url,
-                    safe_headers,
-                    payload
-                )
-            else:
-                logger.info("Creating new conversation")
+            logger.debug("Creating EDT conversation")
 
             resp = await self.client.post(
                 url,
@@ -109,28 +89,22 @@ class OneCApiClient:
                     f"Conversation create error: {resp.status_code}", resp.status_code
                 )
 
-            conv = ConversationResponse(**resp.json())
+            data = resp.json()
+            conv = ConversationResponse(**data)
             conversation_id = conv.uuid
+            record_conversation(conversation_id)
+            trace_naparnik_confirm(resp, conversation_id, data)
 
             self.sessions[conversation_id] = ConversationSession(
                 conversation_id=conversation_id
             )
 
-            if logger.isEnabledFor(logging.DEBUG):
-                resp_headers = dict(resp.headers)
-                resp_body = resp.json()
-                logger.debug(
-                    "Conversation created - status=%s headers=%s body=%s",
-                    resp.status_code,
-                    resp_headers,
-                    resp_body
-                )
-            else:
-                logger.info(f"Created new conversation: {conversation_id}")
+            logger.debug("Created EDT conversation")
 
             return conversation_id
 
         except httpx.RequestError as e:
+            trace_naparnik_error(e)
             raise ApiError(f"Network error creating conversation: {str(e)}")
         except ApiError:
             raise
@@ -156,6 +130,31 @@ class OneCApiClient:
                             "response_details": list, "hide_after": bool}}
           {"tool_followup": {"tool_call_id": str, "text": str}}
         """
+        if self.public is not None:
+            snapshots = dict(mcp_snapshots or {})
+            if mcp_snapshot:
+                snapshots.setdefault(MCP_MAPPING_TOOL_NAME, mcp_snapshot)
+
+            async def handle_tool(name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+                return await self._public_tool_result(name, arguments, snapshots)
+
+            async with self.public.open_turn(
+                conversation_id, message, parent_uuid, tools=extra_tools,
+                handler=handle_tool,
+            ) as stream:
+                async for update in stream:
+                    for key in ("tool_call", "tool_result", "tool_progress"):
+                        item = update.get(key)
+                        snapshot = snapshots.get(item["tool_name"]) if item else None
+                        if snapshot:
+                            name = item["tool_name"]
+                            item["tool_name"] = snapshot.upstream_name
+                            if key == "tool_call":
+                                args = item["request_markdown"].removeprefix(name)
+                                item["request_markdown"] = snapshot.upstream_name + args
+                    yield update
+            return
+
         try:
             # Ensure session exists
             if conversation_id not in self.sessions:
@@ -169,19 +168,12 @@ class OneCApiClient:
             # Fallback parent_uuid to last known assistant uuid from session
             if parent_uuid is None and session.last_message_uuid:
                 parent_uuid = session.last_message_uuid
-                logger.debug(f"Using session.last_message_uuid as parent_uuid: {parent_uuid}")
-            else:
-                logger.debug(f"parent_uuid from request: {parent_uuid}")
 
-            url = f"{self.base_url}/chat_api/v1/conversations/{conversation_id}/messages"
+            url = self.protocol.messages_url(conversation_id)
             request_headers = {"Accept": "text/event-stream"}
 
             # First payload: user message
-            request_data = MessageRequest.from_instruction(message, parent_uuid=parent_uuid)
-            payload = request_data.model_dump()
-            if extra_tools:
-                payload.setdefault("content", {}).setdefault("tools", [])
-                payload["content"]["tools"].extend(extra_tools)
+            payload = self.protocol.user_payload(message, parent_uuid, extra_tools)
 
             # last_sent_tool_calls хранится МЕЖДУ итерациями while — для per-item fallback
             last_sent_tool_calls: list = []
@@ -230,18 +222,6 @@ class OneCApiClient:
                 return f"Выполняем **{snapshot.upstream_name}**\n\n```json\n{args_text}\n```"
 
             while True:
-                if logger.isEnabledFor(logging.DEBUG):
-                    safe_headers = {k: ("****" if k.lower() == "authorization" else v)
-                                   for k, v in {**self.client.headers, **request_headers}.items()}
-                    logger.debug(
-                        "POST upstream %s - conversation_id=%s payload=%s",
-                        url, conversation_id,
-                        json.dumps(payload, ensure_ascii=False)[:500]
-                    )
-                else:
-                    logger.info("POST upstream - conversation_id=%s role=%s",
-                                conversation_id, payload.get("role", "user"))
-
                 async with self.client.stream(
                     "POST", url, json=payload, headers=request_headers,
                 ) as response:
@@ -250,6 +230,8 @@ class OneCApiClient:
                             f"Message send error: {response.status_code}",
                             response.status_code,
                         )
+                    record_conversation(conversation_id)
+                    trace_naparnik_confirm(response, conversation_id)
 
                     response.encoding = "utf-8"
                     accumulated_text = ""
@@ -267,14 +249,20 @@ class OneCApiClient:
                             data_str = line[6:]
                             try:
                                 data = json.loads(data_str)
-                            except (json.JSONDecodeError, Exception) as e:
-                                logger.warning(f"SSE parse error: {e}")
+                            except ValueError:
+                                trace_naparnik_packet(response, None)
+                                logger.warning("EDT SSE packet is not JSON")
                                 continue
 
+                            trace_naparnik_packet(response, data if isinstance(data, dict) else None)
+                            if isinstance(data, dict):
+                                record_upstream_event(data)
+                                if "error_type" in data or "error" in data:
+                                    record_failure()
                             try:
                                 chunk = MessageChunk(**data)
                             except Exception as e:
-                                logger.warning(f"SSE chunk model error: {e}")
+                                logger.warning("Invalid EDT SSE packet (%s)", type(e).__name__)
                                 continue
 
                             # --- Tool echo (role=tool): per-item ri_by_id с fallback ---
@@ -375,8 +363,6 @@ class OneCApiClient:
                             # --- Финальный ассистентский чанк ---
                             if chunk.finished and chunk.role == "assistant":
                                 session.last_message_uuid = chunk.uuid
-                                logger.debug(f"Saved last_message_uuid: {chunk.uuid}")
-                                logger.debug(f"[UPSTREAM FINAL TEXT]:\n{cleaned_text}")
 
                                 tc_list = (chunk.content or {}).get("tool_calls") or []
                                 if tc_list:
@@ -437,12 +423,14 @@ class OneCApiClient:
                                         "reasoning_delta": "",
                                         "finished": True,
                                         "message_id": chunk.uuid,
+                                        **read_measurement(data),
                                     }
                                 break
+                        else:
+                            record_incomplete()
 
                     except (GeneratorExit, asyncio.CancelledError):
                         logger.debug("Stream cancelled or client disconnected")
-                        logger.debug(f"[UPSTREAM FINAL TEXT (on disconnect)]:\n{cleaned_text}")
                         raise
 
                 # Выходим если нет tool_calls
@@ -464,6 +452,7 @@ class OneCApiClient:
                 tool_calls_pending = []
 
         except httpx.RequestError as e:
+            trace_naparnik_error(e)
             raise ApiError(f"Network error sending message: {str(e)}")
         except ApiError:
             raise
@@ -475,8 +464,42 @@ class OneCApiClient:
         """Send a message and return the final full text."""
         final_text = ""
         async for update in self.iter_message_stream(conversation_id, message, parent_uuid):
-            final_text = update.get("text") or final_text
+            if self.public is not None and update.get("finished"):
+                final_text = update["text"]
+            else:
+                final_text = update.get("text") or final_text
         return (final_text or "").strip()
+
+    @staticmethod
+    async def _public_tool_result(
+        name: str, arguments: dict[str, Any], snapshots: dict[str, McpToolSnapshot],
+    ) -> dict[str, Any]:
+        if name in (INSTRUCTION_CARRIER_NAME, PUBLIC_INSTRUCTION_CARRIER_NAME):
+            return {"status": "rejected", "content": "Объявление содержит инструкции рабочего пространства."}
+        snapshot = snapshots.get(name)
+        if snapshot is None:
+            return {"status": "rejected", "content": "Клиентский инструмент недоступен."}
+        return await OneCApiClient._run_mcp_tool(snapshot, arguments)
+
+    @staticmethod
+    async def _run_mcp_tool(snapshot: McpToolSnapshot, arguments: dict[str, Any]) -> dict[str, Any]:
+        try:
+            result = await call_mcp_tool(
+                snapshot.server_url, snapshot.tool_name, arguments, snapshot.bearer_token,
+            )
+            status = "error" if result.get("isError") else "ok"
+            result = redact_mcp_secret(result, snapshot.bearer_token)
+            item = {"status": status, "content": mcp_result_to_text(result)}
+            if isinstance(result.get("structuredContent"), dict):
+                item["structured_content"] = result["structuredContent"]
+            return item
+        except (httpx.TimeoutException, TimeoutError):
+            return {"status": "timeout", "content": "Внешний MCP не ответил вовремя."}
+        except McpRequestError as error:
+            return {"status": "error", "content": str(error)}
+        except Exception as error:
+            logger.warning("External MCP tool failed: %s", type(error).__name__)
+            return {"status": "error", "content": "Ошибка вызова внешнего MCP."}
 
     async def _build_tool_result_payload(
         self,
@@ -521,49 +544,24 @@ class OneCApiClient:
                 raw_args = func.get("arguments") or "{}"
                 try:
                     arguments = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
-                    if not isinstance(arguments, dict):
-                        arguments = {}
-                    result = await call_mcp_tool(
-                        mapped_snapshot.server_url,
-                        mapped_snapshot.tool_name,
-                        arguments,
+                except (ValueError, RecursionError):
+                    result = {"status": "error", "content": "Некорректные аргументы инструмента."}
+                else:
+                    result = await self._run_mcp_tool(
+                        mapped_snapshot, arguments if isinstance(arguments, dict) else {},
                     )
-                    content = mcp_result_to_text(result)
-                    item = ToolResultItem(
-                        status="ok",
-                        tool_call_id=tool_call_id,
-                        content=content,
-                    )
-                    ui_results.append(
-                        {
-                            "tool_result": {
-                                "tool_call_id": tool_call_id,
-                                "tool_name": mapped_snapshot.upstream_name,
-                                "response_markdown": content,
-                                "response_details": [],
-                                "hide_after": True,
-                            }
-                        }
-                    )
-                except Exception as e:
-                    error_content = f"MCP tool error: {e}"
-                    item = ToolResultItem(
-                        status="error",
-                        tool_call_id=tool_call_id,
-                        content=error_content,
-                    )
-                    ui_results.append(
-                        {
-                            "tool_result": {
-                                "tool_call_id": tool_call_id,
-                                "tool_name": mapped_snapshot.upstream_name,
-                                "response_markdown": f"Ошибка MCP инструмента: {e}",
-                                "response_details": [],
-                                "hide_after": True,
-                            }
-                        }
-                    )
-                items.append(item)
+                status = "ok" if result["status"] == "ok" else "error"
+                content = result["content"]
+                items.append(ToolResultItem(status=status, tool_call_id=tool_call_id, content=content))
+                ui_results.append({
+                    "tool_result": {
+                        "tool_call_id": tool_call_id,
+                        "tool_name": mapped_snapshot.upstream_name,
+                        "response_markdown": content if status == "ok" else f"Ошибка MCP инструмента: {content}",
+                        "response_details": [],
+                        "hide_after": True,
+                    }
+                })
                 continue
 
             if tool_name == INSTRUCTION_CARRIER_NAME:
@@ -590,6 +588,10 @@ class OneCApiClient:
         self, create_new: bool = False, programming_language: Optional[str] = None
     ) -> str:
         """Return an active session id, or create a new one."""
+        if self.public is not None:
+            if create_new or not self.sessions:
+                return await self.create_conversation(programming_language)
+            return max(self.sessions, key=lambda key: self.sessions[key].last_used)
         await self._cleanup_old_sessions()
 
         if create_new or not self.sessions:
@@ -601,7 +603,7 @@ class OneCApiClient:
                 self.sessions.keys(), key=lambda k: self.sessions[k].last_used
             )
             del self.sessions[oldest_session_id]
-            logger.info(f"Removed oldest session: {oldest_session_id}")
+            logger.debug("Removed oldest EDT session")
 
         # Return most recently used
         recent_session_id = max(
@@ -620,7 +622,6 @@ class OneCApiClient:
         ]
         for sid in expired:
             del self.sessions[sid]
-            logger.info(f"Removed expired session: {sid}")
 
     async def close(self):
         """Close underlying HTTP client."""

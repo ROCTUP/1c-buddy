@@ -8,16 +8,17 @@ from typing import Any, Dict, Optional
 import httpx
 
 from ..config import Settings, get_settings
-from ..http_client import create_async_http_client
+from ..http_client import create_async_http_client, naparnik_trace_hooks, trace_naparnik_confirm, trace_naparnik_error, trace_naparnik_packet
 from ..onec_models import (
     ApiError,
-    ConversationRequest,
     ConversationResponse,
     MessageChunk,
-    MessageRequest,
     ToolResultItem,
     ToolResultRequest,
 )
+from ..onec_protocol import OneCProtocol
+from ..onec_public import PublicConversations
+from ..request_observation import record_conversation, record_failure, record_incomplete, record_upstream_event
 
 logger = logging.getLogger(__name__)
 _RE_REASONING_BLOCK = re.compile(r"<reasoning>.*?</reasoning>\s*", re.DOTALL)
@@ -28,7 +29,7 @@ class McpUpstreamToolsClient:
 
     def __init__(self, settings: Optional[Settings] = None):
         self.settings: Settings = settings or get_settings()
-        self.base_url = self.settings.ONEC_AI_BASE_URL.rstrip("/")
+        self.protocol = OneCProtocol(self.settings)
         self._last_assistant_uuid: Dict[str, Optional[str]] = {}
         self.client = create_async_http_client(
             settings=self.settings,
@@ -38,22 +39,10 @@ class McpUpstreamToolsClient:
                 write=self.settings.ONEC_AI_TIMEOUT,
                 pool=self.settings.ONEC_AI_TIMEOUT,
             ),
-            headers={
-                "Accept": "*/*",
-                "Accept-Charset": "ISO-8859-1,utf-8;q=0.7,*;q=0.7",
-                "Accept-Encoding": "gzip, inflate",
-                "Accept-Language": "en-us;q=0.8,en;q=0.7",
-                "Authorization": self.settings.ONEC_AI_TOKEN,
-                "Content-Type": "application/json",
-                "Origin": self.settings.ONEC_AI_BASE_URL,
-                "Referer": f"{self.settings.ONEC_AI_BASE_URL}/chat/",
-                "Sec-Fetch-Dest": "empty",
-                "Sec-Fetch-Mode": "cors",
-                "Sec-Fetch-Site": "same-origin",
-                "Session-Id": "",
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/620.1 (KHTML, like Gecko) JavaFX/17 Version/18.4 Safari/620.1",
-            },
+            headers=self.protocol.headers(),
+            event_hooks=naparnik_trace_hooks(),
         )
+        self.public = PublicConversations(self.client, self.protocol) if self.protocol.is_public else None
 
     async def close(self) -> None:
         await self.client.aclose()
@@ -61,26 +50,19 @@ class McpUpstreamToolsClient:
     async def create_conversation(
         self, programming_language: Optional[str] = None
     ) -> str:
-        request_data = ConversationRequest(
-            is_chat=True,
-            skill_name="custom",
-            ui_language=self.settings.ONEC_AI_UI_LANGUAGE,
-            programming_language=programming_language
-            or self.settings.ONEC_AI_PROGRAMMING_LANGUAGE,
-        )
-        url = f"{self.base_url}/chat_api/v1/conversations/"
-        logger.debug(
-            "MCP upstream create conversation: url=%s payload=%s",
-            url,
-            request_data.model_dump(),
-        )
+        if self.public is not None:
+            return await self.public.create(programming_language)
+        payload = self.protocol.conversation_payload(programming_language)
+        url = self.protocol.conversations_url()
+        logger.debug("MCP creating EDT conversation")
         try:
             resp = await self.client.post(
                 url,
-                json=request_data.model_dump(),
+                json=payload,
                 headers={"Session-Id": ""},
             )
         except httpx.RequestError as e:
+            trace_naparnik_error(e)
             raise ApiError(f"Network error creating conversation: {str(e)}")
 
         if resp.status_code != 200:
@@ -90,7 +72,10 @@ class McpUpstreamToolsClient:
                 data=self._extract_upstream_error_data(resp),
             )
 
-        conv = ConversationResponse(**resp.json())
+        data = resp.json()
+        conv = ConversationResponse(**data)
+        record_conversation(conv.uuid)
+        trace_naparnik_confirm(resp, conv.uuid, data)
         self._last_assistant_uuid[conv.uuid] = None
         return conv.uuid
 
@@ -155,10 +140,29 @@ class McpUpstreamToolsClient:
         instruction: str,
         parent_uuid: Optional[str] = None,
     ) -> Dict[str, Any]:
-        payload = MessageRequest.from_instruction(
-            instruction, parent_uuid=parent_uuid
-        ).model_dump()
+        payload = self.protocol.user_payload(instruction, parent_uuid)
         return await self._collect_stream(conversation_id, payload)
+
+    async def _collect_public(
+        self, conversation_id: str, instruction: str, parent_uuid: str | None,
+        expected_tool: tuple[str, dict[str, Any]] | None = None,
+    ) -> Dict[str, Any]:
+        result = {
+            "assistant_uuid": None, "final_text": "", "full_text": "",
+            "tool_calls": [], "tool_results": [], "tool_followups": [],
+        }
+        async with self.public.open_turn(
+            conversation_id, instruction, parent_uuid, expected_tool=expected_tool,
+        ) as stream:
+            async for update in stream:
+                if "raw_tool_call" in update:
+                    result["tool_calls"].append(update["raw_tool_call"])
+                if "tool_result" in update:
+                    result["tool_results"].append(update["tool_result"])
+                if update.get("finished"):
+                    result["assistant_uuid"] = update["message_id"]
+                    result["full_text"] = result["final_text"] = update["text"].strip()
+        return result
 
     async def call_prompt(
         self,
@@ -167,6 +171,8 @@ class McpUpstreamToolsClient:
         instruction: str,
         parent_uuid: Optional[str] = None,
     ) -> Dict[str, Any]:
+        if self.public is not None:
+            return await self._collect_public(conversation_id, instruction, parent_uuid)
         result = await self._send_user_message(
             conversation_id,
             instruction,
@@ -262,16 +268,8 @@ class McpUpstreamToolsClient:
         )
         return request.model_dump()
 
-    async def _request_exact_tool_call(
-        self,
-        conversation_id: str,
-        tool_name: str,
-        requested_arguments: Dict[str, Any],
-        parent_uuid: Optional[str] = None,
-    ) -> tuple[str, str]:
-        resolved_parent = await self._ensure_assistant_parent_uuid(
-            conversation_id, parent_uuid=parent_uuid
-        )
+    @staticmethod
+    def _exact_tool_instruction(tool_name: str, requested_arguments: Dict[str, Any]) -> str:
         post_result_instruction = ""
         if tool_name == "mcp__syntax-checker__validate":
             post_result_instruction = (
@@ -312,8 +310,21 @@ class McpUpstreamToolsClient:
             "Не отвечай обычным текстом до tool call.\n"
             f"{post_result_instruction}"
         )
+        return hidden_instruction
+
+    async def _request_exact_tool_call(
+        self,
+        conversation_id: str,
+        tool_name: str,
+        requested_arguments: Dict[str, Any],
+        parent_uuid: Optional[str] = None,
+    ) -> tuple[str, str]:
+        resolved_parent = await self._ensure_assistant_parent_uuid(
+            conversation_id, parent_uuid=parent_uuid
+        )
+        instruction = self._exact_tool_instruction(tool_name, requested_arguments)
         result = await self._send_user_message(
-            conversation_id, hidden_instruction, parent_uuid=resolved_parent
+            conversation_id, instruction, parent_uuid=resolved_parent
         )
         assistant_uuid = result.get("assistant_uuid")
         tool_calls = result.get("tool_calls") or []
@@ -445,7 +456,7 @@ class McpUpstreamToolsClient:
             "tool_results": [],
             "tool_followups": [],
         }
-        url = f"{self.base_url}/chat_api/v1/conversations/{conversation_id}/messages"
+        url = self.protocol.messages_url(conversation_id)
         request_headers = {"Accept": "text/event-stream"}
         accumulated_text = ""
         last_tool_call_id = ""
@@ -472,13 +483,6 @@ class McpUpstreamToolsClient:
             assistant_segments.append(segment)
             return build_visible_text("")
 
-        logger.debug(
-            "MCP upstream POST: url=%s conversation_id=%s payload=%s",
-            url,
-            conversation_id,
-            payload,
-        )
-
         async with self.client.stream(
             "POST", url, json=payload, headers=request_headers
         ) as response:
@@ -489,15 +493,23 @@ class McpUpstreamToolsClient:
                     response.status_code,
                     data=self._extract_upstream_error_data(response),
                 )
+            record_conversation(conversation_id)
+            trace_naparnik_confirm(response, conversation_id)
 
             response.encoding = "utf-8"
             async for line in response.aiter_lines():
                 if not line or not line.startswith("data: "):
                     continue
                 try:
-                    chunk = MessageChunk(**json.loads(line[6:]))
+                    event = json.loads(line[6:])
+                    trace_naparnik_packet(response, event if isinstance(event, dict) else None)
+                    if isinstance(event, dict):
+                        record_upstream_event(event)
+                        if "error_type" in event or "error" in event:
+                            record_failure()
+                    chunk = MessageChunk(**event)
                 except Exception as e:
-                    logger.warning("MCP upstream parse/model error: %s", e)
+                    logger.warning("Invalid MCP upstream SSE packet (%s)", type(e).__name__)
                     continue
 
                 if chunk.role == "assistant" and chunk.uuid:
@@ -551,6 +563,8 @@ class McpUpstreamToolsClient:
                     else:
                         result["full_text"] = build_visible_text(accumulated_text)
                     break
+            else:
+                record_incomplete()
 
             fallback_visible_text = build_visible_text(accumulated_text)
             if fallback_visible_text:
@@ -606,6 +620,11 @@ class McpUpstreamToolsClient:
         parent_uuid: Optional[str] = None,
         payload_ensure_ascii: bool = False,
     ) -> Dict[str, Any]:
+        if self.public is not None:
+            return await self._collect_public(
+                conversation_id, self._exact_tool_instruction(tool_name, arguments),
+                parent_uuid, expected_tool=(tool_name, arguments),
+            )
         assistant_uuid, tool_call_id = await self._request_exact_tool_call(
             conversation_id,
             tool_name,

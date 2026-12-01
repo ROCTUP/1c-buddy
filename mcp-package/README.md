@@ -65,6 +65,7 @@ startup_timeout_sec = 30
 
 [mcp_servers.onec-buddy.env]
 ONEC_AI_TOKEN = "<your_1c_ai_token>"
+ONEC_AI_API_MODE = "edt"
 ONEC_AI_UI_LANGUAGE = "russian"
 MCP_TOOL_CALL_MODE = "direct"
 ```
@@ -74,6 +75,8 @@ MCP_TOOL_CALL_MODE = "direct"
 `ONEC_AI_TOKEN` обязателен. Пустой или состоящий из пробелов токен — ошибка конфигурации: процесс завершится с кодом `2` ещё до MCP-handshake, а не будет молча ходить в 1C.ai без учётных данных.
 
 Остальные (`ONEC_AI_UI_LANGUAGE`, `ONEC_AI_TIMEOUT`, `MCP_TOOL_CALL_MODE`, `SSL_VERIFY`, прокси) — те же, что у полного пакета, см. [README_FULL.md](../README_FULL.md).
+
+`ONEC_AI_API_MODE=edt` использует текущий API EDT. Значение `public` переключает upstream на Public API и использует `ONEC_AI_TOKEN` как Bearer. После изменения перезапустите MCP. Доступность конкретных серверных инструментов в режиме `direct` зависит от Public API Напарника.
 
 `.env` **никогда** не подхватывается автоматически из текущего каталога — только через `--env-file`. Существующее окружение приоритетнее файла.
 
@@ -86,6 +89,8 @@ Extra `[http]` поднимает минимальный FastAPI ровно с �
 | `POST /mcp` | MCP JSON-RPC: `initialize`, `tools/list`, `tools/call` |
 | `GET /mcp` | имя и версия сервера |
 | `GET /health` | `{"status": "ok", "version": "..."}` |
+
+Если задан `MCP_ACCESS_TOKEN`, отправляйте `Authorization: Bearer <токен>` на оба маршрута `/mcp`. При пустой настройке HTTP MCP открыт. Локальный stdio использует свою обычную конфигурацию.
 
 Ни `/chat`, ни `/v1`, ни `/docs`, ни `/openapi.json` — документация FastAPI отключена.
 

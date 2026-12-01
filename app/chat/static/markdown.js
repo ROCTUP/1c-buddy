@@ -114,6 +114,14 @@
     return result;
   }
 
+  function renderCodeBlock(code, language) {
+    const cls = language && /^[\w+-]+$/.test(language) ? ' class="lang-' + language.toLowerCase() + '"' : "";
+    return '<pre class="code-block" style="position:relative;padding-right:42px;">' +
+      '<button type="button" class="code-copy-btn" title="Скопировать" aria-label="Скопировать" data-copy-code>⧉</button>' +
+      '<code' + cls + '>' + escapeHTML(code) + '</code>' +
+      '</pre>';
+  }
+
   function render(md) {
     if (!md) return "";
 
@@ -307,17 +315,8 @@
     // 2) Extract fenced code blocks and replace with placeholders
     const codeBlocks = [];
     md = md.replace(/```([\w+-]*)\r?\n([\s\S]*?)```/g, function (_m, lang, code) {
-      const cls = lang ? ' class="lang-' + String(lang).toLowerCase() + '"' : "";
-      // Inject a copy-to-clipboard button into fenced code blocks.
-      // Its appearance is defined by .code-copy-btn in styles.css so that it
-      // follows the active theme.
-      const html =
-        '<pre class="code-block" style="position:relative;padding-right:42px;">' +
-          '<button type="button" class="code-copy-btn" title="Скопировать" aria-label="Скопировать" data-copy-code>⧉</button>' +
-          '<code' + cls + '>' + escapeHTML(code) + '</code>' +
-        '</pre>';
       const token = "§§CODEBLOCK" + codeBlocks.length + "§§";
-      codeBlocks.push(html);
+      codeBlocks.push(renderCodeBlock(code, lang));
       return token;
     });
 
@@ -503,6 +502,7 @@
 
   window.Markdown = {
     render,
+    renderCodeBlock,
   };
 
   // One-time delegated handler for copy buttons in code blocks and Mermaid diagrams.

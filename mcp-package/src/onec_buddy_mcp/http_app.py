@@ -15,8 +15,10 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from app import __version__
+from app.config import get_settings
 from app.mcp.constants import MCP_SERVER_NAME
 from app.mcp.http_transport import router as mcp_router, shutdown_mcp_state
+from app.transport_logging import install_request_metadata_filters
 
 logging.basicConfig(
     level=getattr(logging, os.environ.get("LOG_LEVEL", "INFO").upper(), logging.INFO),
@@ -24,11 +26,14 @@ logging.basicConfig(
 )
 
 logger = logging.getLogger(__name__)
+install_request_metadata_filters()
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    settings = get_settings()
     logger.info("Starting %s v%s (MCP-only, HTTP)", MCP_SERVER_NAME, __version__)
+    logger.info("1C.ai upstream API mode: %s", settings.ONEC_AI_API_MODE)
     yield
     # The router creates the upstream client lazily on app.state, so it owns the
     # disposal too.

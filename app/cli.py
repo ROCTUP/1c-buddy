@@ -97,12 +97,15 @@ def _run_http(args: argparse.Namespace) -> int:
 
     require_token()
 
+    from .config import get_settings
+
     uvicorn.run(
         "app.main:app",
         host=args.host,
         port=args.port,
         log_level=level.lower(),
         reload=args.reload,
+        workers=1 if get_settings().public_agent_api_enabled else None,
     )
     return EXIT_OK
 

@@ -86,6 +86,8 @@ class ConversationSession(BaseModel):
     last_used: datetime = Field(default_factory=datetime.now)
     messages_count: int = 0
     last_message_uuid: Optional[str] = None  # uuid последнего ответа ассистента
+    refresh_parent: bool = False
+    client_tool_names: set[str] = Field(default_factory=set)
 
 
 # Добавляем метод ПОСЛЕ определения класса, чтобы Pydantic его не видел при инициализации

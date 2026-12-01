@@ -1,4 +1,9 @@
 (() => {
+  const {
+    normalizeChatSettings, loadChatSettings, saveChatSettings, ensurePublicSelection,
+    clearMcpServerSelections, readMcpToken, saveMcpToken, clearMcpTokens, mcpServerPayload, buildStreamCustomization,
+  } = window.ChatMcpSettings;
+
   const chatEl = document.getElementById("chat");
   const form = document.getElementById("send-form");
   const input = document.getElementById("message-input");
@@ -50,6 +55,11 @@
   const settingsSaveFeedback = document.getElementById("settings-save-feedback");
   const mcpServerNameInput = document.getElementById("mcp-server-name");
   const mcpServerUrlInput = document.getElementById("mcp-server-url");
+  const mcpServerTokenInput = document.getElementById("mcp-server-token");
+  const mcpPersonal = document.getElementById("mcp-personal");
+  const mcpMapping = document.getElementById("mcp-mapping");
+  const mcpPresets = document.getElementById("mcp-presets");
+  const mcpPresetsList = document.getElementById("mcp-presets-list");
   const mcpServerFormError = document.getElementById("mcp-server-form-error");
   const mcpAddServerBtn = document.getElementById("mcp-add-server-btn");
   const mcpServersList = document.getElementById("mcp-servers-list");
@@ -68,7 +78,6 @@
   window.conversationsManager = conversationsManager;
 
   let convId = ""; // API conversation_id
-  let forceNewSession = false;
   let streaming = false;
   let currentAssistantBubble = null;
   let currentEventSource = null;
@@ -80,10 +89,15 @@
   const messageOriginalHTML = new Map();
 
   const HISTORY_LIMIT = 500;
-  const CHAT_SETTINGS_KEY = "onec_chat_custom_settings";
+  const personalCatalogs = new Map();
+  const presetCatalogs = new Map();
+  const mcpRefreshes = new Map();
+  const presetRefreshes = new Map();
   const defaultChatCapabilities = {
+    api_mode: "edt",
     custom_instructions_enabled: false,
     custom_mcp_enabled: false,
+    mcp_presets: [],
     custom_instructions_max_length: 4000,
     custom_mcp_max_servers: 10,
     custom_mcp_max_tools_per_server: 100
@@ -177,36 +191,6 @@
   let totalInputTokens = 0;
   let totalOutputTokens = 0;
 
-  function defaultChatSettings() {
-    return {
-      workspaceInstructions: "",
-      mcpServers: [],
-      activeMapping: null,
-      activeFindMapping: null
-    };
-  }
-
-  function loadChatSettings() {
-    try {
-      const raw = localStorage.getItem(CHAT_SETTINGS_KEY);
-      if (!raw) return defaultChatSettings();
-      const parsed = JSON.parse(raw);
-      return {
-        workspaceInstructions: String(parsed.workspaceInstructions || ""),
-        mcpServers: Array.isArray(parsed.mcpServers) ? parsed.mcpServers : [],
-        activeMapping: parsed.activeMapping || null,
-        activeFindMapping: parsed.activeFindMapping || null
-      };
-    } catch (e) {
-      console.error("Failed to load chat settings:", e);
-      return defaultChatSettings();
-    }
-  }
-
-  function saveChatSettings(settings) {
-    localStorage.setItem(CHAT_SETTINGS_KEY, JSON.stringify(settings));
-  }
-
   function showSettingsFeedback(message) {
     if (!settingsSaveFeedback) return;
     settingsSaveFeedback.textContent = message;
@@ -271,7 +255,7 @@
 
   async function loadChatCapabilities() {
     try {
-      const response = await fetch("/chat/api/config");
+      const response = await fetch("api/config", { cache: "no-store" });
       if (response.ok) {
         const config = await response.json();
         chatCapabilities = { ...chatCapabilities, ...config };
@@ -293,9 +277,15 @@
   function applySettingsCapabilityState() {
     const instructionsEnabled = !!chatCapabilities.custom_instructions_enabled;
     const mcpEnabled = !!chatCapabilities.custom_mcp_enabled;
-    settingsBtn.hidden = !instructionsEnabled && !mcpEnabled;
+    const isPublic = chatCapabilities.api_mode === "public";
+    const hasPresets = getMcpPresets().length > 0;
+    settingsBtn.hidden = !instructionsEnabled && !mcpEnabled && !hasPresets;
     instructionsDisabled.hidden = instructionsEnabled;
     mcpDisabled.hidden = mcpEnabled;
+    mcpPersonal.hidden = !mcpEnabled;
+    mcpPresets.hidden = !hasPresets;
+    mcpMapping.hidden = isPublic;
+    mcpServerTokenInput.disabled = !mcpEnabled;
     workspaceInstructionsInput.disabled = !instructionsEnabled;
     mcpServerNameInput.disabled = !mcpEnabled;
     mcpServerUrlInput.disabled = !mcpEnabled;
@@ -304,9 +294,10 @@
     mcpActiveFindToolSelect.disabled = !mcpEnabled;
   }
 
-  function openSettingsModal(tab = "instructions") {
+  function openSettingsModal() {
     renderSettingsModal();
-    setSettingsTab(tab);
+    if (chatCapabilities.custom_instructions_enabled) setSettingsTab("instructions");
+    else setSettingsTab("mcp");
     settingsModal.classList.remove("hidden");
   }
 
@@ -418,12 +409,123 @@
     const settings = loadChatSettings();
     workspaceInstructionsInput.value = settings.workspaceInstructions || "";
     applySettingsCapabilityState();
+    renderMcpSettings(settings);
+  }
+
+  function renderMcpSettings(settings = loadChatSettings()) {
+    if (chatCapabilities.api_mode === "public" && chatCapabilities.custom_mcp_enabled) {
+      ensurePublicSelection(settings);
+    }
     renderMcpServers(settings);
+    renderMcpPresets(settings);
     renderMcpMapping(settings);
+  }
+
+  function getMcpPresets() {
+    return chatCapabilities.api_mode === "public" && Array.isArray(chatCapabilities.mcp_presets)
+      ? chatCapabilities.mcp_presets
+      : [];
+  }
+
+  function mcpToolCheckbox(tool, checked, onChange, disabled = false) {
+    const label = document.createElement("label");
+    label.className = "mcp-tool-item";
+    const text = tool.unavailable ? tool.name + " (недоступен)" : tool.name;
+    label.title = tool.description || text;
+    const cb = document.createElement("input");
+    cb.type = "checkbox";
+    cb.checked = checked;
+    cb.disabled = disabled;
+    cb.addEventListener("change", () => onChange(cb.checked));
+    label.append(cb, document.createTextNode(" " + text));
+    return label;
+  }
+
+  function showMcpError(card, message) {
+    if (!message) return;
+    const error = document.createElement("div");
+    error.className = "mcp-server-error";
+    error.textContent = message;
+    card.appendChild(error);
+  }
+
+  function renderMcpPresets(settings) {
+    mcpPresetsList.replaceChildren();
+    for (const preset of getMcpPresets()) {
+      const state = Object.hasOwn(settings.mcpPresetOverrides, preset.id) ? settings.mcpPresetOverrides[preset.id] : {};
+      const enabled = state.enabled ?? preset.enabled_by_default;
+      function update(change) {
+        const latest = loadChatSettings();
+        const previous = Object.hasOwn(latest.mcpPresetOverrides, preset.id) ? latest.mcpPresetOverrides[preset.id] : {};
+        latest.mcpPresetOverrides = { ...latest.mcpPresetOverrides, [preset.id]: change(previous) };
+        saveChatSettings(latest);
+        renderMcpPresets(latest);
+      }
+
+      const card = document.createElement("div");
+      card.className = "mcp-server-card";
+      card.dataset.presetId = preset.id;
+      const head = document.createElement("label");
+      head.className = "mcp-preset-head";
+      const serverName = document.createElement("span");
+      serverName.className = "mcp-preset-name";
+      serverName.textContent = preset.name;
+      const status = document.createElement("span");
+      status.className = "mcp-preset-status";
+      status.textContent = enabled ? "Включён" : "Выключен";
+      status.setAttribute("aria-hidden", "true");
+      const toggle = document.createElement("input");
+      toggle.type = "checkbox";
+      toggle.className = "mcp-preset-switch";
+      toggle.checked = enabled;
+      toggle.setAttribute("role", "switch");
+      toggle.addEventListener("change", () => {
+        update(previous => ({ ...previous, enabled: toggle.checked }));
+      });
+      head.append(serverName, status, toggle);
+      card.appendChild(head);
+
+      const catalogPanel = document.createElement("div");
+      catalogPanel.className = "mcp-preset-catalog";
+      const catalogHead = document.createElement("div");
+      catalogHead.className = "mcp-preset-catalog-head";
+      const catalogTitle = document.createElement("span");
+      catalogTitle.textContent = "Инструменты";
+      const refresh = document.createElement("button");
+      refresh.type = "button";
+      refresh.className = "mcp-preset-refresh";
+      refresh.setAttribute("aria-label", "Обновить каталог инструментов " + preset.name);
+      const refreshIcon = document.createElement("span");
+      refreshIcon.textContent = "↻";
+      refreshIcon.setAttribute("aria-hidden", "true");
+      refresh.append(refreshIcon, document.createTextNode("Обновить"));
+      refresh.addEventListener("click", () => refreshPresetTools(preset.id));
+      catalogHead.append(catalogTitle, refresh);
+      catalogPanel.appendChild(catalogHead);
+
+      const catalog = presetCatalogs.get(preset.id);
+      showMcpError(catalogPanel, catalog?.error);
+      const tools = document.createElement("div");
+      tools.className = "mcp-tools-list";
+      tools.setAttribute("role", "group");
+      tools.setAttribute("aria-label", "Инструменты " + preset.name);
+      for (const name of preset.tools) {
+        const detected = catalog?.tools.find(tool => tool.name === name);
+        const checked = !Object.hasOwn(state.tools || {}, name) || state.tools[name];
+        tools.appendChild(mcpToolCheckbox(detected || { name, unavailable: catalog?.loaded }, checked, value => {
+          update(previous => ({ ...previous, tools: { ...previous.tools, [name]: value } }));
+        }, !enabled));
+      }
+      catalogPanel.appendChild(tools);
+      card.appendChild(catalogPanel);
+      mcpPresetsList.appendChild(card);
+    }
   }
 
   function renderMcpServers(settings) {
     mcpServersList.innerHTML = "";
+    if (!chatCapabilities.custom_mcp_enabled) return;
+    const isPublic = chatCapabilities.api_mode === "public";
     if (!settings.mcpServers.length) {
       const empty = document.createElement("div");
       empty.className = "settings-hint";
@@ -440,7 +542,28 @@
       const head = document.createElement("div");
       head.className = "mcp-server-head";
 
-      const tools = Array.isArray(server.tools) ? server.tools : [];
+      function updateServer(change) {
+        const latest = loadChatSettings();
+        const current = latest.mcpServers.find(item => item.id === server.id);
+        if (!current || current.url !== server.url || change(current, latest) === false) return;
+        saveChatSettings(latest);
+        renderMcpSettings(latest);
+      }
+
+      const cached = isPublic ? personalCatalogs.get(server.id) : null;
+      const catalog = cached?.url === server.url ? cached : null;
+      const choices = isPublic ? settings.publicActiveTools.filter(item => item.server_id === server.id) : [];
+      const chosenNames = new Set(choices.map(item => item.tool_name));
+      const tools = [...(catalog?.tools ?? server.tools)];
+      for (const name of chosenNames) {
+        if (!tools.some(tool => tool.name === name)) {
+          tools.push({
+            name,
+            unavailable: catalog?.loaded,
+            description: catalog?.loaded ? "Инструмент отсутствует в каталоге MCP." : "Обновите каталог для проверки.",
+          });
+        }
+      }
       const toggleTools = document.createElement("button");
       toggleTools.type = "button";
       toggleTools.className = "mcp-tools-toggle";
@@ -448,21 +571,17 @@
       toggleTools.title = server.toolsCollapsed === false ? "Скрыть инструменты" : "Показать инструменты";
       toggleTools.setAttribute("aria-expanded", String(server.toolsCollapsed === false));
       toggleTools.disabled = !tools.length;
-      toggleTools.addEventListener("click", () => {
-        server.toolsCollapsed = server.toolsCollapsed === false;
-        saveChatSettings(settings);
-        renderSettingsModal();
-      });
+      toggleTools.addEventListener("click", () => updateServer(current => {
+        current.toolsCollapsed = current.toolsCollapsed === false;
+      }));
 
       const enabled = document.createElement("input");
       enabled.type = "checkbox";
       enabled.checked = server.enabled !== false;
       enabled.title = "Включить сервер";
-      enabled.addEventListener("change", () => {
-        server.enabled = enabled.checked;
-        saveChatSettings(settings);
-        renderSettingsModal();
-      });
+      enabled.addEventListener("change", () => updateServer(current => {
+        current.enabled = enabled.checked;
+      }));
 
       const name = document.createElement("input");
       name.type = "text";
@@ -470,46 +589,47 @@
       name.placeholder = "server_name";
       name.pattern = "[A-Za-z][A-Za-z0-9_-]*";
       name.title = "Латиница, цифры, _ и -. Первый символ — буква.";
-      name.addEventListener("change", () => {
+      name.addEventListener("change", () => updateServer((current, latest) => {
         const nextName = name.value.trim();
         const error = getMcpServerNameError(nextName);
-        if (error) {
+        const duplicate = findDuplicateMcpServer(latest, { name: nextName, excludeId: server.id });
+        if (error || duplicate) {
           name.classList.add("settings-input-error");
-          name.value = server.name || "";
-          setStatus(error);
-          return;
+          name.value = current.name;
+          setStatus(error || "MCP сервер с таким именем уже добавлен.");
+          return false;
         }
-        const duplicate = findDuplicateMcpServer(settings, { name: nextName, excludeId: server.id });
-        if (duplicate) {
-          const message = "MCP сервер с таким именем уже добавлен.";
-          name.classList.add("settings-input-error");
-          name.value = server.name || "";
-          setStatus(message);
-          return;
-        }
-        name.classList.remove("settings-input-error");
-        server.name = nextName;
-        saveChatSettings(settings);
-        renderSettingsModal();
-      });
+        current.name = nextName;
+      }));
 
       const url = document.createElement("input");
       url.type = "url";
       url.value = server.url || "";
       url.placeholder = "http://192.168.0.1:6003/mcp";
       url.addEventListener("change", () => {
+        const latest = loadChatSettings();
+        const current = latest.mcpServers.find(item => item.id === server.id);
+        if (!current) return;
         const nextUrl = url.value.trim();
-        const duplicate = findDuplicateMcpServer(settings, { url: nextUrl, excludeId: server.id });
+        const duplicate = findDuplicateMcpServer(latest, { url: nextUrl, excludeId: server.id });
         if (duplicate) {
           const message = "MCP сервер с таким URL уже добавлен.";
           url.classList.add("settings-input-error");
-          url.value = server.url || "";
+          url.value = current.url;
           setStatus(message);
           return;
         }
         url.classList.remove("settings-input-error");
-        server.url = nextUrl;
-        saveChatSettings(settings);
+        if (nextUrl === current.url) return;
+        saveMcpToken(current, "");
+        personalCatalogs.delete(server.id);
+        mcpRefreshes.delete(server.id);
+        current.url = nextUrl;
+        current.tools = [];
+        current.error = null;
+        clearMcpServerSelections(latest, server.id);
+        saveChatSettings(latest);
+        renderMcpSettings(latest);
       });
 
       const refresh = document.createElement("button");
@@ -528,48 +648,49 @@
       remove.addEventListener("click", () => {
         const next = loadChatSettings();
         next.mcpServers = next.mcpServers.filter(item => item.id !== server.id);
-        if (next.activeMapping && next.activeMapping.server_id === server.id) {
-          next.activeMapping = null;
-        }
-        if (next.activeFindMapping && next.activeFindMapping.server_id === server.id) {
-          next.activeFindMapping = null;
-        }
+        clearMcpServerSelections(next, server.id);
+        saveMcpToken(server, "");
+        personalCatalogs.delete(server.id);
+        mcpRefreshes.delete(server.id);
         saveChatSettings(next);
-        renderSettingsModal();
+        renderMcpSettings(next);
       });
 
       head.append(toggleTools, enabled, name, url, refresh, remove);
       card.appendChild(head);
+      card.appendChild(renderMcpTokenEditor(server));
 
-      if (server.error) {
-        const err = document.createElement("div");
-        err.className = "mcp-server-error";
-        err.textContent = server.error;
-        card.appendChild(err);
-      }
+      showMcpError(card, catalog ? catalog.error : server.error);
 
       if (tools.length && server.toolsCollapsed === false) {
         const list = document.createElement("div");
         list.className = "mcp-tools-list";
         tools.forEach(tool => {
+          if (isPublic) {
+            list.appendChild(mcpToolCheckbox(tool, chosenNames.has(tool.name), checked => updateServer((_, latest) => {
+              ensurePublicSelection(latest);
+              latest.publicActiveTools = latest.publicActiveTools.filter(
+                item => item.server_id !== server.id || item.tool_name !== tool.name,
+              );
+              if (checked) latest.publicActiveTools.push({ server_id: server.id, tool_name: tool.name });
+            }), !server.enabled));
+            return;
+          }
           const label = document.createElement("label");
           label.className = "mcp-tool-item";
           const cb = document.createElement("input");
           cb.type = "checkbox";
           cb.checked = tool.enabled !== false;
-          cb.addEventListener("change", () => {
-            tool.enabled = cb.checked;
-            const active = settings.activeMapping;
-            if (active && active.server_id === server.id && active.tool_name === tool.name && !tool.enabled) {
-              settings.activeMapping = null;
+          cb.addEventListener("change", () => updateServer((current, latest) => {
+            const currentTool = current.tools.find(item => item.name === tool.name);
+            if (!currentTool) return false;
+            currentTool.enabled = cb.checked;
+            if (!cb.checked) {
+              const mapping = { server_id: current.id, tool_name: currentTool.name };
+              if (sameMcpMapping(latest.activeMapping, mapping)) latest.activeMapping = null;
+              if (sameMcpMapping(latest.activeFindMapping, mapping)) latest.activeFindMapping = null;
             }
-            const activeFind = settings.activeFindMapping;
-            if (activeFind && activeFind.server_id === server.id && activeFind.tool_name === tool.name && !tool.enabled) {
-              settings.activeFindMapping = null;
-            }
-            saveChatSettings(settings);
-            renderMcpMapping(settings);
-          });
+          }));
           label.title = tool.description || tool.name;
           label.append(cb, document.createTextNode(" " + tool.name));
           list.appendChild(label);
@@ -579,6 +700,41 @@
 
       mcpServersList.appendChild(card);
     });
+  }
+
+  function renderMcpTokenEditor(server) {
+    const row = document.createElement("div");
+    row.className = "mcp-server-auth";
+    const token = document.createElement("input");
+    token.type = "password";
+    token.autocomplete = "new-password";
+    token.placeholder = readMcpToken(server) ? "Bearer-токен задан" : "Bearer-токен (необязательно)";
+    token.setAttribute("aria-label", "Bearer-токен");
+    function update(value) {
+      const current = loadChatSettings().mcpServers.find(item => item.id === server.id);
+      if (current?.url !== server.url) return;
+      saveMcpToken(current, value);
+      personalCatalogs.delete(server.id);
+      mcpRefreshes.delete(server.id);
+      token.value = "";
+      renderMcpSettings();
+      if (current.enabled) refreshSingleMcpServerTools(server.id);
+    }
+    const save = document.createElement("button");
+    save.type = "button";
+    save.className = "settings-action-neutral";
+    save.textContent = "Сохранить токен";
+    save.addEventListener("click", () => { if (token.value.trim()) update(token.value); });
+    row.append(token, save);
+    if (readMcpToken(server)) {
+      const clear = document.createElement("button");
+      clear.type = "button";
+      clear.className = "settings-action-neutral";
+      clear.textContent = "Удалить токен";
+      clear.addEventListener("click", () => update(""));
+      row.appendChild(clear);
+    }
+    return row;
   }
 
   function getEnabledMcpToolOptions(settings) {
@@ -594,6 +750,7 @@
   }
 
   function renderMcpMapping(settings) {
+    if (chatCapabilities.api_mode === "public") return;
     const options = getEnabledMcpToolOptions(settings);
     renderMcpMappingSelect(options, settings.activeMapping || {}, mcpActiveToolSelect, mcpActiveToolName);
     renderMcpMappingSelect(options, settings.activeFindMapping || {}, mcpActiveFindToolSelect, mcpActiveFindToolName);
@@ -625,100 +782,89 @@
     return !!left && !!right && left.server_id === right.server_id && left.tool_name === right.tool_name;
   }
 
-  async function refreshMcpTools() {
-    if (!chatCapabilities.custom_mcp_enabled) {
-      setStatus("MCP отключен на сервере");
-      return;
+  async function requestMcpCatalog(body) {
+    const response = await fetch("api/mcp/list-tools", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      throw new Error((typeof data.error === "string" ? data.error : data.message) || "Каталог MCP недоступен.");
     }
-    const settings = loadChatSettings();
-    setStatus("Обновление MCP tools...", true);
-    try {
-      const response = await fetch("/chat/api/mcp/list-tools", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ servers: settings.mcpServers })
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || `HTTP ${response.status}`);
-      }
-      const byId = new Map((data.servers || []).map(server => [server.id, server]));
-      settings.mcpServers = settings.mcpServers.map(server => {
-        const next = byId.get(server.id);
-        if (!next) return server;
-        const oldTools = new Map((server.tools || []).map(tool => [tool.name, tool]));
-        return {
-          ...server,
-          error: next.error || null,
-          tools: (next.tools || []).map(tool => ({
-            name: tool.name,
-            description: tool.description || "",
-            inputSchema: tool.inputSchema || null,
-            enabled: oldTools.get(tool.name)?.enabled !== false
-          }))
-        };
-      });
-      saveChatSettings(settings);
-      renderSettingsModal();
-      setStatus("MCP tools обновлены");
-    } catch (error) {
-      console.error(error);
-      setStatus("Ошибка обновления MCP tools");
-    }
+    return data;
   }
 
   async function refreshSingleMcpServerTools(serverId) {
-    if (!chatCapabilities.custom_mcp_enabled) {
-      setStatus("MCP отключен на сервере");
-      return;
-    }
-    const settings = loadChatSettings();
-    const server = settings.mcpServers.find(item => item.id === serverId);
+    if (!chatCapabilities.custom_mcp_enabled) return;
+    const server = loadChatSettings().mcpServers.find(item => item.id === serverId);
     if (!server) return;
-    setStatus("Обновление MCP tools...", true);
+    const mode = chatCapabilities.api_mode;
+    const token = server.enabled ? readMcpToken(server) : "";
+    const revision = Symbol();
+    mcpRefreshes.set(serverId, revision);
+    setStatus("Обновление каталога MCP…", true);
+    let updated;
     try {
-      const response = await fetch("/chat/api/mcp/list-tools", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ servers: [server] })
-      });
-      const data = await response.json();
-      if (!response.ok) {
-        throw new Error(data.error || `HTTP ${response.status}`);
-      }
-      const updated = (data.servers || [])[0];
-      const latest = loadChatSettings();
-      latest.mcpServers = latest.mcpServers.map(item => {
-        if (item.id !== serverId || !updated) return item;
-        const oldTools = new Map((item.tools || []).map(tool => [tool.name, tool]));
-        return {
-          ...item,
-          error: updated.error || null,
-          toolsCollapsed: false,
-          tools: (updated.tools || []).map(tool => ({
-            name: tool.name,
-            description: tool.description || "",
-            inputSchema: tool.inputSchema || null,
-            enabled: oldTools.get(tool.name)?.enabled !== false
-          }))
-        };
-      });
-      saveChatSettings(latest);
-      renderSettingsModal();
-      const added = updated?.tools?.length || 0;
-      setStatus(added ? `MCP tools обновлены: ${added}` : "MCP tools не найдены");
+      const data = await requestMcpCatalog({ servers: [mcpServerPayload(server, mode, token)] });
+      updated = (data.servers || []).find(item => item.id === serverId);
     } catch (error) {
-      console.error(error);
-      const latest = loadChatSettings();
-      latest.mcpServers = latest.mcpServers.map(item => (
-        item.id === serverId
-          ? { ...item, toolsCollapsed: false, error: String(error.message || error) }
-          : item
-      ));
-      saveChatSettings(latest);
-      renderSettingsModal();
-      setStatus("Ошибка обновления MCP tools");
+      updated = { error: error.message };
     }
+    if (mcpRefreshes.get(serverId) !== revision) return;
+    mcpRefreshes.delete(serverId);
+    const settings = loadChatSettings();
+    const current = settings.mcpServers.find(item => item.id === serverId);
+    if (!current || current.url !== server.url || current.enabled !== server.enabled ||
+        chatCapabilities.api_mode !== mode || !chatCapabilities.custom_mcp_enabled ||
+        (current.enabled && readMcpToken(current) !== token)) return;
+    current.toolsCollapsed = false;
+    const error = updated?.error || (!updated ? "Сервер MCP недоступен." : null);
+    if (mode === "public") {
+      const previous = personalCatalogs.get(serverId);
+      const loaded = updated?.catalog_loaded === true;
+      personalCatalogs.set(serverId, {
+        url: server.url, error,
+        loaded: loaded || previous?.loaded,
+        tools: loaded ? updated.tools : previous?.tools ?? current.tools,
+      });
+    } else {
+      current.error = error;
+      if (!error && Array.isArray(updated?.tools)) {
+        const previous = new Map(current.tools.map(tool => [tool.name, tool.enabled]));
+        current.tools = updated.tools.map(tool => ({ ...tool, enabled: previous.get(tool.name) !== false }));
+      }
+    }
+    saveChatSettings(settings);
+    renderMcpSettings(settings);
+    setStatus(error || "Каталог MCP обновлён");
+  }
+
+  async function refreshPresetTools(id) {
+    if (!getMcpPresets().some(preset => preset.id === id)) return;
+    const revision = Symbol();
+    presetRefreshes.set(id, revision);
+    setStatus("Обновление каталога MCP…", true);
+    let updated;
+    try {
+      const data = await requestMcpCatalog({ preset_ids: [id] });
+      updated = (data.presets || []).find(preset => preset.id === id);
+    } catch (error) {
+      updated = { error: error.message };
+    }
+    if (presetRefreshes.get(id) !== revision) return;
+    presetRefreshes.delete(id);
+    if (!getMcpPresets().some(preset => preset.id === id)) return;
+    const error = updated?.error || (!updated ? "Преднастроенный MCP недоступен." : null);
+    const previous = presetCatalogs.get(id);
+    const loaded = updated?.catalog_loaded === true;
+    presetCatalogs.set(id, {
+      error,
+      loaded: loaded || previous?.loaded,
+      tools: loaded ? updated.tools : previous?.tools ?? [],
+    });
+    renderMcpPresets(loadChatSettings());
+    setStatus(error || "Каталог MCP обновлён");
   }
 
   function exportChatSettings() {
@@ -744,43 +890,11 @@
       throw new Error("В файле есть MCP сервер с некорректным именем");
     }
     if (!confirm("Заменить текущие настройки импортированными?")) return;
-    saveChatSettings({
-      workspaceInstructions: String(parsed.workspaceInstructions || ""),
-      mcpServers: parsed.mcpServers,
-      activeMapping: parsed.activeMapping || null,
-      activeFindMapping: parsed.activeFindMapping || null
-    });
+    clearMcpTokens();
+    personalCatalogs.clear();
+    mcpRefreshes.clear();
+    saveChatSettings(normalizeChatSettings(parsed));
     renderSettingsModal();
-  }
-
-  function buildStreamCustomization() {
-    const settings = loadChatSettings();
-    const body = {};
-    if (chatCapabilities.custom_instructions_enabled && settings.workspaceInstructions.trim()) {
-      body.workspace_instructions = settings.workspaceInstructions
-        .slice(0, chatCapabilities.custom_instructions_max_length || 4000);
-    }
-    if (chatCapabilities.custom_mcp_enabled) {
-      body.mcp_config = {
-        servers: settings.mcpServers.slice(0, chatCapabilities.custom_mcp_max_servers || 10).map(server => ({
-          id: server.id,
-          name: isValidMcpServerName(server.name) ? server.name : server.id,
-          url: server.url,
-          enabled: server.enabled !== false,
-          tools: (server.tools || []).map(tool => ({
-            name: tool.name,
-            enabled: tool.enabled !== false
-          }))
-        }))
-      };
-      if (settings.activeMapping) {
-        body.active_mcp_mapping = settings.activeMapping;
-      }
-      if (settings.activeFindMapping) {
-        body.active_mcp_find_mapping = settings.activeFindMapping;
-      }
-    }
-    return body;
   }
 
   // Mermaid initialization and rendering
@@ -1022,6 +1136,8 @@
 
   // Lock/unlock UI during streaming
   function setStreamingUIState(isStreaming) {
+    clearChatBtn.disabled = isStreaming;
+    clearAllConversationsBtn.disabled = isStreaming;
     // Disable new conversation button
     newConversationBtn.disabled = isStreaming;
     if (isStreaming) {
@@ -1108,20 +1224,11 @@
     return conversationsManager.loadHistory(activeConv.id);
   }
 
-  // Save history for current active conversation
-  function saveHistory(arr) {
-    const activeConv = conversationsManager.getActive();
-    if (!activeConv) return;
-    conversationsManager.saveHistory(activeConv.id, arr);
-  }
-
-  function saveMessageToHistory(msg) {
-    const arr = loadHistory();
-    arr.push(msg);
-    if (arr.length > HISTORY_LIMIT) {
-      arr.splice(0, arr.length - HISTORY_LIMIT);
-    }
-    saveHistory(arr);
+  function saveMessageToHistory(msg, conversation) {
+    return conversationsManager.saveHistory(conversation.id, history => {
+      history.push(msg);
+      return history.slice(-HISTORY_LIMIT);
+    }, conversation);
   }
 
   function renderHistory() {
@@ -1190,16 +1297,37 @@
       });
 
       // Delete conversation
-      deleteBtn.addEventListener("click", (e) => {
+      deleteBtn.addEventListener("click", async (e) => {
         e.stopPropagation();
         if (confirm(`Удалить беседу "${conv.title}"?`)) {
-          conversationsManager.deleteConversation(conv.id);
+          let deleted;
+          await conversationsManager.deleteConversation(conv.id, value => { deleted = value; });
+          if (deleted && currentEventSource?.conversationId === conv.id) {
+            currentEventSource.close();
+          }
           renderConversationsList();
 
           // If we deleted active conversation, switch to the new active one
           const newActive = conversationsManager.getActive();
           if (newActive) {
             switchToConversation(newActive.id);
+          }
+          if (deleted?.conversation_id && deleted.deletion_key) {
+            try {
+              const response = await fetch("api/conversations/delete", {
+                method: "POST",
+                headers: { "Content-Type": "application/json" },
+                body: JSON.stringify({
+                  conversation_id: deleted.conversation_id,
+                  api_mode: deleted.api_mode || "edt",
+                  deletion_key: deleted.deletion_key,
+                }),
+                keepalive: true,
+              });
+              if (!response.ok) throw new Error("Серверное удаление не подтверждено");
+            } catch {
+              setStatus("Удалено из чата. У Напарника удалить не удалось.");
+            }
           }
         }
       });
@@ -1254,7 +1382,9 @@
 
   function setStatus(text, showSpinner = false) {
     if (showSpinner) {
-      statusEl.innerHTML = '<span class="spinner"></span>' + text;
+      const spinner = document.createElement("span");
+      spinner.className = "spinner";
+      statusEl.replaceChildren(spinner, document.createTextNode(text));
     } else {
       statusEl.textContent = text;
     }
@@ -1270,7 +1400,7 @@
     }
   }
 
-  function appendMessage(role, text, append = false, ts = null, tokens = null, files = null, messageId = null, reasoning = null, toolCalls = null) {
+  function appendMessage(role, text, append = false, ts = null, tokens = null, files = null, messageId = null, reasoning = null, toolCalls = null, textUpdate = "legacy") {
     let bubbleWrap = null;
     let createdNow = false;
 
@@ -1287,7 +1417,7 @@
         avatar.textContent = "👤";
       } else {
         const img = document.createElement("img");
-        img.src = "/chat/static/buddy_small.png";
+        img.src = "static/buddy_small.png";
         img.alt = "assistant";
         img.style.width = "100%";
         img.style.height = "100%";
@@ -1347,9 +1477,11 @@
           bubbleWrap.dataset.inputTokens = tokens.input_tokens || 0;
           bubbleWrap.dataset.outputTokens = tokens.output_tokens || 0;
           bubbleWrap.dataset.totalTokens = tokens.total_tokens || 0;
+          bubbleWrap.dataset.tokensEstimated = String(tokens.estimated === true);
 
           // Update tooltip content
           tokenTooltip.innerHTML = `
+            ${tokens.estimated ? '<div class="token-estimate">Локальная оценка</div>' : ""}
             <div class="token-row">
               <span class="token-label">Исходящие:</span>
               <span class="token-value">${tokens.input_tokens || 0}</span>
@@ -1427,7 +1559,7 @@
       const prev = bubbleWrap.dataset.raw || "";
       let delta = text || "";
 
-      if (append && delta) {
+      if (append && delta && textUpdate === "legacy") {
         // If upstream mistakenly sends full text instead of a pure delta, trim known prefix
         if (delta.startsWith(prev)) {
           delta = delta.slice(prev.length);
@@ -1452,7 +1584,7 @@
         }
       }
 
-      const next = append ? prev + delta : (text || "");
+      const next = append && textUpdate !== "replace" ? prev + delta : (text || "");
       bubbleWrap.dataset.raw = next;
 
       if (window.Markdown && typeof window.Markdown.render === "function") {
@@ -1589,6 +1721,10 @@
   }
 
   // ================== Tool Calls UI ==================
+
+  function toolBlockId(event) {
+    return event.parent_uuid ? JSON.stringify([event.parent_uuid, event.tool_call_id]) : event.tool_call_id;
+  }
 
   function decodeHtmlEntities(text) {
     const textarea = document.createElement("textarea");
@@ -1786,7 +1922,7 @@
   // Theme first: renderHistory() below draws mermaid diagrams, and they must be
   // rendered with the palette that is actually going to be shown.
   initTheme();
-  loadChatCapabilities().then(() => {
+  const chatCapabilitiesReady = loadChatCapabilities().then(() => {
     applySettingsCapabilityState();
   });
   const activeConv = conversationsManager.getActive();
@@ -1835,22 +1971,20 @@
   });
 
   // Clear current conversation history
-  clearChatBtn.addEventListener("click", () => {
+  clearChatBtn.addEventListener("click", async () => {
     const activeConv = conversationsManager.getActive();
     if (!activeConv) return;
 
     if (confirm("Очистить историю текущей беседы?")) {
+      await conversationsManager.resetConversation(activeConv.id, chatCapabilities.api_mode);
       chatEl.innerHTML = "";
       currentAssistantBubble = null;
       messageOriginalHTML.clear();
-      conversationsManager.saveHistory(activeConv.id, []);
 
       if (searchContainer.classList.contains("visible")) {
         performChatSearch({ scrollToCurrent: false });
       }
 
-      // Reset API conversation_id
-      activeConv.conversation_id = null;
       convId = "";
       setSession("");
 
@@ -1863,13 +1997,13 @@
   });
 
   // Clear all conversations
-  clearAllConversationsBtn.addEventListener("click", () => {
+  clearAllConversationsBtn.addEventListener("click", async () => {
     const conversations = conversationsManager.getAll();
     if (conversations.length === 0) return;
 
     const confirmMsg = `Вы уверены, что хотите удалить все беседы (${conversations.length})?\n\nЭто действие нельзя отменить!`;
     if (confirm(confirmMsg)) {
-      conversationsManager.clearAll();
+      await conversationsManager.clearAll();
 
       // Clear chat display
       chatEl.innerHTML = "";
@@ -1967,7 +2101,7 @@
   });
 
   // Settings handlers
-  settingsBtn.addEventListener("click", () => openSettingsModal("instructions"));
+  settingsBtn.addEventListener("click", openSettingsModal);
   settingsCloseBtn.addEventListener("click", requestCloseSettingsModal);
   settingsFooterCloseBtn.addEventListener("click", requestCloseSettingsModal);
   settingsModal.addEventListener("click", (e) => {
@@ -1986,8 +2120,13 @@
       settings.mcpServers = [];
       settings.activeMapping = null;
       settings.activeFindMapping = null;
+      settings.publicActiveTools = [];
+      settings.mcpPresetOverrides = {};
+      clearMcpTokens();
+      personalCatalogs.clear();
+      mcpRefreshes.clear();
       saveChatSettings(settings);
-      renderSettingsModal();
+      renderMcpSettings(settings);
       return;
     }
     settings.workspaceInstructions = "";
@@ -2044,18 +2183,21 @@
     }
     setMcpFormError("");
     const serverId = generateSettingsId("mcp");
-    settings.mcpServers.push({
+    const server = {
       id: serverId,
       name,
       url,
       enabled: true,
       tools: [],
       toolsCollapsed: false
-    });
+    };
+    settings.mcpServers.push(server);
+    saveMcpToken(server, mcpServerTokenInput.value);
     saveChatSettings(settings);
     mcpServerNameInput.value = "";
     mcpServerUrlInput.value = "";
-    renderSettingsModal();
+    mcpServerTokenInput.value = "";
+    renderMcpSettings(settings);
     refreshSingleMcpServerTools(serverId);
   });
   mcpServerNameInput.addEventListener("input", () => setMcpFormError(""));
@@ -2458,75 +2600,82 @@
   searchNextBtn.addEventListener("click", () => navigateChatSearch(1));
 
 
-  form.addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const message = (input.value || "").trim();
+  form.addEventListener("submit", async (event) => {
+    event.preventDefault();
+    await chatCapabilitiesReady;
+    if (streaming) return;
+    const inputValue = input.value || "";
+    const message = inputValue.trim();
+    const fileManager = window.fileAttachmentManager;
+    const attachments = [...(fileManager?.attachedFiles || [])];
+    if (!message && !attachments.length) return;
 
-    // Check if we have at least a message or attached files
-    const hasAttachedFiles = window.fileAttachmentManager && window.fileAttachmentManager.attachedFiles.length > 0;
-    if (!message && !hasAttachedFiles) return;
-
-    // Check if this is an automatic fix message that should be hidden
     const skipUserMessage = window.__skipUserMessage || false;
-    window.__skipUserMessage = false; // Reset flag
-
-    input.value = "";
-    input.style.height = 'auto'; // Reset textarea height after sending
-
-    // Save info about attached files including content
-    let attachedFilesInfo = null;
-    if (hasAttachedFiles) {
-      attachedFilesInfo = window.fileAttachmentManager.attachedFiles.map(fileData => ({
-        name: fileData.file.name,
-        size: fileData.size,
-        content: fileData.content,
-        type: fileData.file.type || 'text/plain'
-      }));
+    window.__skipUserMessage = false;
+    let conversation = conversationsManager.getActive();
+    if (!conversation || (
+      conversation.conversation_id && (conversation.api_mode || "edt") !== chatCapabilities.api_mode
+    )) {
+      conversation = conversationsManager.createConversation();
+      switchToConversation(conversation.id);
     }
 
-    // Combine message with attached files content
-    let fullMessage = message;
-    if (hasAttachedFiles) {
-      const filesContent = window.fileAttachmentManager.getAttachedFilesContent();
-      fullMessage = message + filesContent;
-    }
-
+    const attachedFilesInfo = attachments.length ? attachments.map(fileData => ({
+      name: fileData.file.name,
+      size: fileData.file.size,
+      content: fileData.content,
+      type: fileData.file.type || "text/plain",
+    })) : null;
+    const fullMessage = message + (attachments.length ? fileManager.getAttachedFilesContent() : "");
     const ts = Date.now();
-
-    // Only show user message in chat if it's not an automatic fix
-    if (!skipUserMessage) {
-      appendMessage("user", message, false, ts, null, attachedFilesInfo);
-      saveMessageToHistory({ role: "user", text: message, ts, convId, files: attachedFilesInfo });
-    }
-
-    // Clear attached files after sending
-    if (hasAttachedFiles) {
-      window.fileAttachmentManager.clearAttachedFiles();
-    }
-
-    // Update conversations list to reflect new message (only if message was shown)
-    if (!skipUserMessage) {
-      renderConversationsList();
+    const controller = new AbortController();
+    const request = { conversationId: conversation.id, close: () => controller.abort() };
+    let confirmed = false;
+    async function confirmUserMessage(savedConversation) {
+      if (confirmed) return;
+      confirmed = true;
+      if (input.value === inputValue) {
+        input.value = "";
+        input.style.height = "auto";
+      }
+      if (attachments.length) fileManager.clearAttachedFiles(attachments);
+      if (!skipUserMessage) {
+        appendMessage("user", message, false, ts, null, attachedFilesInfo);
+        await saveMessageToHistory({
+          role: "user", text: message, ts, convId: savedConversation.conversation_id, files: attachedFilesInfo,
+        }, savedConversation);
+        renderConversationsList();
+        setStreamingUIState(true);
+      }
     }
 
     setStatus("Отправка...", true);
-    streaming = false;
-
-    // Start a fresh assistant bubble for the next reply
     currentAssistantBubble = null;
+    currentEventSource = request;
+    streaming = true;
+    setStreamingUIState(true);
+    setStopMode();
 
     try {
-      streaming = true;
-      setStreamingUIState(true);
-      setStopMode();
-      await startStream(fullMessage);
-    } catch (err) {
-      console.error(err);
-      appendMessage("assistant", "Ошибка: " + (err?.message || "unknown"));
-      setStatus("Ошибка");
-      setSendMode();
+      const warnings = await startStream(fullMessage, conversation, controller.signal, confirmUserMessage);
+      if (!controller.signal.aborted) setStatus(warnings.length ? warnings.join(" · ") : "Готово");
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      if (error.code === "api_mode_mismatch") {
+        await loadChatCapabilities();
+        if (controller.signal.aborted) return;
+        applySettingsCapabilityState();
+        switchToConversation(conversationsManager.createConversation().id);
+        setStatus("Режим изменился. Отправьте черновик в новой беседе.");
+      } else {
+        appendMessage("assistant", "Ошибка: " + (error.message || "Связь с сервером прервана."));
+        setStatus("Ошибка");
+      }
     } finally {
-      if (!streaming) {
+      if (currentEventSource === request) {
+        currentEventSource = null;
+        currentAssistantBubble = null;
+        streaming = false;
         setStreamingUIState(false);
         setSendMode();
       }
@@ -2578,117 +2727,99 @@
     if (rc) rc.scrollTop = rc.scrollHeight;
   }
 
-  async function startStream(message) {
-
-    // Find last assistant message to get parent_uuid
-    let parentUuid = null;
-    const history = loadHistory();
-    for (let i = history.length - 1; i >= 0; i--) {
-      if (history[i].role === "assistant" && history[i].message_id) {
-        parentUuid = history[i].message_id;
-        break;
-      }
+  async function startStream(message, conversation, signal, confirmUserMessage) {
+    const conversationId = conversation.conversation_id || null;
+    const mode = conversationId ? conversation.api_mode || "edt" : chatCapabilities.api_mode;
+    let parentUuid = conversation.parent_uuid || null;
+    if (conversationId && !Object.hasOwn(conversation, "parent_uuid")) {
+      const last = conversationsManager.loadHistory(conversation.id).reverse().find(
+        item => item.role === "assistant" && item.message_id,
+      );
+      parentUuid = last?.message_id || null;
     }
-
-    const requestBody = {
-      message: message,
-      conversation_id: convId || null,
-      create_new_session: forceNewSession || !convId,
-      programming_language: null,
-      parent_uuid: parentUuid,
-      ...buildStreamCustomization()
-    };
-    forceNewSession = false;
-
-    // Use fetch for POST SSE streaming
-    const response = await fetch("/chat/api/stream", {
+    const response = await fetch("api/stream", {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-      },
-      body: JSON.stringify(requestBody),
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        message,
+        conversation_id: conversationId,
+        api_mode: mode,
+        create_new_session: !conversationId,
+        programming_language: null,
+        parent_uuid: conversationId ? parentUuid : null,
+        ...buildStreamCustomization(chatCapabilities, mode),
+      }),
+      signal,
     });
-
     if (!response.ok) {
-      throw new Error(`HTTP error! status: ${response.status}`);
+      const data = await response.json().catch(() => ({}));
+      const error = new Error(data.error?.message || ("Ошибка HTTP " + response.status));
+      error.code = data.error?.code;
+      throw error;
     }
 
     const reader = response.body.getReader();
     const decoder = new TextDecoder();
     let buffer = "";
-
+    let finished = false;
+    let streamError = null;
+    const warnings = [];
+    let savedConversation = conversation;
     setStatus("Стрим...", true);
 
-    // Custom EventSource-like object to maintain compatibility
+    function rememberConversation(updated) {
+      if (!updated) throw new Error("Беседа изменилась в другой вкладке.");
+      savedConversation = updated;
+    }
+
+    const listeners = {};
     const es = {
-      handlers: {},
-      addEventListener(event, handler) {
-        if (!this.handlers[event]) this.handlers[event] = [];
-        this.handlers[event].push(handler);
-      },
-      close() {
-        reader.cancel();
+      addEventListener(event, listener) {
+        listeners[event] = listener;
       },
       emit(event, data) {
-        const handlers = this.handlers[event] || [];
-        handlers.forEach(h => h({ data }));
-      }
+        return listeners[event]?.({ data });
+      },
     };
 
-    currentEventSource = es;
-
-    // Process SSE stream
-    (async () => {
-      try {
-        let currentEvent = "message";
-
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-
-          buffer += decoder.decode(value, { stream: true });
-          const lines = buffer.split("\n");
-          buffer = lines.pop() || "";
-
-          for (const line of lines) {
-            if (!line.trim()) {
-              // Empty line resets event type
-              currentEvent = "message";
-              continue;
-            }
-
-            if (line.startsWith("event: ")) {
-              currentEvent = line.slice(7).trim();
-              continue;
-            }
-
-            if (line.startsWith("data: ")) {
-              const dataStr = line.slice(6);
-              es.emit(currentEvent, dataStr);
-            }
-          }
-        }
-      } catch (err) {
-        if (es.handlers.onerror) {
-          es.handlers.onerror(err);
+    es.addEventListener("mcp_warning", ev => {
+      const message = JSON.parse(ev.data).message;
+      warnings.push(message);
+      setStatus(message, true);
+    });
+    es.addEventListener("meta", async (ev) => {
+      const data = JSON.parse(ev.data);
+      if (data.conversation_id) {
+        rememberConversation(await conversationsManager.updateApiConversationId(
+          conversation.id, data.conversation_id, data.api_mode || mode, savedConversation, data.deletion_key,
+        ));
+        if (conversationsManager.getActive()?.id === conversation.id) setSession(data.conversation_id);
+      }
+      if (mode === "edt") await confirmUserMessage(savedConversation);
+    });
+    es.addEventListener("accepted", async (ev) => {
+      if (mode === "public") {
+        const messageId = JSON.parse(ev.data).message_id;
+        if (!messageId) throw new Error("Отсутствует подтверждение сообщения Напарником.");
+        rememberConversation(await conversationsManager.acceptApiMessage(
+          conversation.id, messageId, savedConversation,
+        ));
+        await confirmUserMessage(savedConversation);
+      }
+    });
+    es.addEventListener("replace", (ev) => {
+      const data = JSON.parse(ev.data);
+      if (!currentAssistantBubble && !data.text && !data.reasoning) return;
+      appendMessage("assistant", data.text || "", true, null, null, null, null, null, null, "replace");
+      if (data.message_id) currentAssistantBubble.dataset.messageId = data.message_id;
+      if ("reasoning" in data) {
+        currentAssistantBubble.dataset.reasoning = data.reasoning || "";
+        if (data.reasoning) {
+          _renderReasoningBlock(currentAssistantBubble, data.reasoning);
+        } else {
+          currentAssistantBubble.querySelector(".reasoning-block")?.remove();
         }
       }
-    })();
-
-    es.addEventListener("meta", (ev) => {
-      try {
-        const d = JSON.parse(ev.data);
-        if (d.conversation_id) {
-          convId = d.conversation_id;
-          setSession(d.conversation_id);
-
-          // Update conversation's API conversation_id
-          const activeConv = conversationsManager.getActive();
-          if (activeConv) {
-            conversationsManager.updateApiConversationId(activeConv.id, d.conversation_id);
-          }
-        }
-      } catch (_) {}
     });
 
     es.addEventListener("reset", () => {
@@ -2708,7 +2839,7 @@
           const t = String(d.text || "");
           console.debug("[SSE delta]", { len: t.length, head: t.slice(0, 80), tail: t.slice(-80) });
         }
-        appendMessage("assistant", d.text || "", true);
+        appendMessage("assistant", d.text || "", true, null, null, null, null, null, null, d.exact ? "delta" : "legacy");
 
         if (d.message_id && currentAssistantBubble) {
           currentAssistantBubble.dataset.messageId = d.message_id;
@@ -2726,21 +2857,23 @@
     es.addEventListener("tool_call", (ev) => {
       try {
         const d = JSON.parse(ev.data);
-        appendToolCall(d.tool_call_id, d.tool_name, d.request_markdown);
+        appendToolCall(toolBlockId(d), d.tool_name, d.request_markdown);
       } catch (_) {}
     });
+
+    es.addEventListener("tool_progress", () => setStatus("Выполняется инструмент…", true));
 
     es.addEventListener("tool_result", (ev) => {
       try {
         const d = JSON.parse(ev.data);
-        updateToolResult(d.tool_call_id, d.response_markdown, d.response_details || [], d.hide_after);
+        updateToolResult(toolBlockId(d), d.response_markdown, d.response_details || [], d.hide_after);
       } catch (_) {}
     });
 
     es.addEventListener("tool_followup", (ev) => {
       try {
         const d = JSON.parse(ev.data);
-        updateToolFollowup(d.tool_call_id, d.text || "");
+        updateToolFollowup(toolBlockId(d), d.text || "");
       } catch (_) {}
     });
 
@@ -2752,6 +2885,7 @@
           currentAssistantBubble.dataset.inputTokens = d.input_tokens || 0;
           currentAssistantBubble.dataset.outputTokens = d.output_tokens || 0;
           currentAssistantBubble.dataset.totalTokens = d.total_tokens || 0;
+          currentAssistantBubble.dataset.tokensEstimated = String(d.estimated === true);
 
           // Accumulate tokens for conversation total
           totalInputTokens += d.input_tokens || 0;
@@ -2763,6 +2897,7 @@
           const tokenTooltip = bubble ? bubble.querySelector(".token-tooltip") : null;
           if (tokenTooltip) {
             tokenTooltip.innerHTML = `
+              ${d.estimated ? '<div class="token-estimate">Локальная оценка</div>' : ""}
               <div class="token-row">
                 <span class="token-label">Исходящие:</span>
                 <span class="token-value">${d.input_tokens || 0}</span>
@@ -2785,82 +2920,67 @@
       }
     });
 
-    es.addEventListener("done", () => {
-      try {
-        let finalText = "";
-        if (currentAssistantBubble) {
-          finalText = currentAssistantBubble.dataset.raw || "";
-          const b = currentAssistantBubble.querySelector(".bubble");
-          const meta = b ? b.querySelector(".meta") : null;
-          const ts3 = Date.now();
-          if (meta) meta.textContent = formatTs(ts3);
+    es.addEventListener("done", async (ev) => {
+      finished = true;
+      const messageId = JSON.parse(ev.data).message_id || currentAssistantBubble?.dataset.messageId;
+      if (messageId) {
+        rememberConversation(await conversationsManager.updateApiParent(conversation.id, messageId, savedConversation));
+      }
+      if (!currentAssistantBubble) return;
 
-          // Get token info from dataset
-          const tokens = {
-            input_tokens: parseInt(currentAssistantBubble.dataset.inputTokens || 0),
-            output_tokens: parseInt(currentAssistantBubble.dataset.outputTokens || 0),
-            total_tokens: parseInt(currentAssistantBubble.dataset.totalTokens || 0)
-          };
-
-          const messageId = currentAssistantBubble.dataset.messageId;
-
-          // Collapse reasoning and tool-call blocks after stream completes
-          if (currentAssistantBubble) {
-            const rb = currentAssistantBubble.querySelector(".reasoning-block");
-            if (rb) rb.removeAttribute("open");
-            currentAssistantBubble.querySelectorAll(".tool-call-block").forEach(b => b.removeAttribute("open"));
-          }
-
-          const toolCalls = JSON.parse(currentAssistantBubble ? (currentAssistantBubble.dataset.toolCalls || "[]") : "[]");
-
-          saveMessageToHistory({
-            role: "assistant",
-            text: finalText,
-            reasoning: currentAssistantBubble ? (currentAssistantBubble.dataset.reasoning || "") : "",
-            tool_calls: toolCalls,
-            ts: ts3,
-            convId,
-            tokens: tokens,
-            message_id: messageId
-          });
-
-          // Update conversations list to reflect new message count and time
-          renderConversationsList();
-        }
-      } catch {}
-      es.close();
-      currentEventSource = null;
-      streaming = false;
-      setStreamingUIState(false);
-      setSendMode();
-      setStatus("Готово");
-      // Next assistant reply should start a fresh bubble
-      currentAssistantBubble = null;
+      const bubble = currentAssistantBubble;
+      const ts = Date.now();
+      const meta = bubble.querySelector(".meta");
+      if (meta) meta.textContent = formatTs(ts);
+      bubble.querySelectorAll(".reasoning-block, .tool-call-block").forEach(block => block.removeAttribute("open"));
+      await saveMessageToHistory({
+        role: "assistant",
+        text: bubble.dataset.raw || "",
+        reasoning: bubble.dataset.reasoning || "",
+        tool_calls: JSON.parse(bubble.dataset.toolCalls || "[]"),
+        ts,
+        convId: savedConversation.conversation_id,
+        tokens: {
+          input_tokens: Number(bubble.dataset.inputTokens || 0),
+          output_tokens: Number(bubble.dataset.outputTokens || 0),
+          total_tokens: Number(bubble.dataset.totalTokens || 0),
+          estimated: bubble.dataset.tokensEstimated === "true",
+        },
+        message_id: messageId,
+      }, savedConversation);
+      renderConversationsList();
     });
-
     es.addEventListener("error", (ev) => {
-      try {
-        if (ev.data) {
-          const d = JSON.parse(ev.data);
-          if (d.message) appendMessage("assistant", "Ошибка: " + d.message);
-        }
-      } catch (_) {}
-      es.close();
-      currentEventSource = null;
-      streaming = false;
-      setStreamingUIState(false);
-      setSendMode();
-      setStatus("Ошибка");
+      const data = JSON.parse(ev.data);
+      streamError = new Error(data.message || "Не удалось получить ответ.");
+      streamError.code = data.error_type;
     });
 
-    es.onerror = () => {
-      es.close();
-      currentEventSource = null;
-      streaming = false;
-      setStreamingUIState(false);
-      setSendMode();
-      setStatus("Ошибка сети");
-    };
+    try {
+      let currentEvent = "message";
+      while (!finished && !streamError && !signal.aborted) {
+        const { done, value } = await reader.read();
+        if (done || signal.aborted) break;
+        buffer += decoder.decode(value, { stream: true });
+        const lines = buffer.split("\n");
+        buffer = lines.pop() || "";
+        for (const line of lines) {
+          if (!line.trim()) {
+            currentEvent = "message";
+          } else if (line.startsWith("event: ")) {
+            currentEvent = line.slice(7).trim();
+          } else if (line.startsWith("data: ")) {
+            await es.emit(currentEvent, line.slice(6));
+            if (finished || streamError || signal.aborted) break;
+          }
+        }
+      }
+      if (streamError) throw streamError;
+      if (!finished && !signal.aborted) throw new Error("Поток завершился до получения полного ответа.");
+    } finally {
+      await reader.cancel().catch(() => {});
+    }
+    return warnings;
   }
 })();
 
@@ -3112,7 +3232,7 @@ class FileAttachmentManager {
 
   async loadConfig() {
     try {
-      const response = await fetch('/chat/api/config');
+      const response = await fetch("api/config");
       if (response.ok) {
         const config = await response.json();
         this.maxSizeKB = config.max_attached_files_size_kb || 500;
@@ -3264,8 +3384,8 @@ class FileAttachmentManager {
     return filesContent;
   }
 
-  clearAttachedFiles() {
-    this.attachedFiles = [];
+  clearAttachedFiles(files = this.attachedFiles) {
+    this.attachedFiles = this.attachedFiles.filter(file => !files.includes(file));
     this.renderAttachedFiles();
   }
 

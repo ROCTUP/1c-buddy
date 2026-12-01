@@ -661,6 +661,11 @@ body {
   overflow: auto;
 }
 
+.settings-tabs button[hidden],
+.settings-actions button[hidden] {
+  display: none;
+}
+
 .settings-footer {
   padding: 12px 16px;
   border-top: 1px solid var(--hover);
@@ -697,6 +702,7 @@ body {
 
 .settings-textarea,
 .mcp-server-form input,
+.mcp-server-auth input,
 .mcp-mapping select,
 .mcp-server-head input[type="text"],
 .mcp-server-head input[type="url"] {
@@ -989,6 +995,133 @@ body {
   margin-bottom: 14px;
 }
 
+#mcp-server-token {
+  grid-column: 1 / -1;
+  min-width: 0;
+}
+
+#mcp-presets:not([hidden]) {
+  margin-bottom: 16px;
+}
+
+.mcp-preset-head {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 2px 4px;
+  cursor: pointer;
+}
+
+.mcp-preset-name {
+  flex: 1;
+  min-width: 0;
+  color: var(--text);
+  font-size: 15px;
+  font-weight: 650;
+  overflow-wrap: anywhere;
+}
+
+.mcp-preset-status {
+  color: var(--muted);
+  font-size: 12px;
+}
+
+.mcp-preset-switch {
+  appearance: none;
+  display: inline-grid;
+  align-items: center;
+  flex: none;
+  box-sizing: border-box;
+  width: 36px;
+  height: 20px;
+  margin: 0;
+  padding: 2px;
+  border: 1px solid var(--border-strong);
+  border-radius: 999px;
+  background: var(--surface-inset);
+  cursor: pointer;
+}
+
+.mcp-preset-switch::before {
+  content: "";
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: var(--muted);
+}
+
+.mcp-preset-switch:checked {
+  justify-items: end;
+  border-color: var(--accent-2);
+  background: var(--accent-2);
+}
+
+.mcp-preset-switch:checked::before {
+  background: white;
+}
+
+.mcp-preset-switch:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+
+.mcp-preset-catalog {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.mcp-preset-catalog-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 12px;
+  color: var(--text);
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.mcp-server-card button.mcp-preset-refresh {
+  margin-inline-start: auto;
+  padding: 4px 8px;
+  color: var(--muted);
+  font-size: 12px;
+  line-height: 18px;
+  background: transparent;
+  box-shadow: none;
+  transform: none;
+}
+
+.mcp-server-card button.mcp-preset-refresh:hover {
+  border-color: var(--border-strong);
+  color: var(--text);
+  background: var(--hover);
+}
+
+.mcp-preset-catalog .mcp-tools-list {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 200px), 1fr));
+}
+
+.mcp-server-auth {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+}
+
+.mcp-server-auth input {
+  flex: 1 1 180px;
+  min-width: 0;
+}
+
+.token-estimate {
+  color: var(--muted);
+  margin-bottom: 6px;
+}
+
 .mcp-servers-list {
   display: flex;
   flex-direction: column;
@@ -1254,84 +1387,84 @@ main > .composer {
 
 /* --- BSL --- */
 .msg .bubble code .tok-k,
-.file-viewer-content code .tok-k {                /* keywords */
+:is(.file-viewer-content, .history-entry) code .tok-k {                /* keywords */
   color: var(--syn-keyword);
   font-weight: 600;
 }
 .msg .bubble code .tok-type,
-.file-viewer-content code .tok-type {             /* 1C types/objects */
+:is(.file-viewer-content, .history-entry) code .tok-type {             /* 1C types/objects */
   color: var(--syn-type);
   font-weight: 500;
 }
 .msg .bubble code .tok-builtin,
-.file-viewer-content code .tok-builtin {          /* built-in functions */
+:is(.file-viewer-content, .history-entry) code .tok-builtin {          /* built-in functions */
   color: var(--syn-builtin);
 }
 .msg .bubble code .tok-str,
-.file-viewer-content code .tok-str {              /* strings */
+:is(.file-viewer-content, .history-entry) code .tok-str {              /* strings */
   color: var(--syn-string);
 }
 .msg .bubble code .tok-com,
-.file-viewer-content code .tok-com {              /* comments */
+:is(.file-viewer-content, .history-entry) code .tok-com {              /* comments */
   color: var(--syn-comment);
   font-style: italic;
 }
 .msg .bubble code .tok-num,
-.file-viewer-content code .tok-num {              /* numbers */
+:is(.file-viewer-content, .history-entry) code .tok-num {              /* numbers */
   color: var(--syn-number);
 }
 .msg .bubble code .tok-attr,
-.file-viewer-content code .tok-attr {             /* directives like &НаКлиенте */
+:is(.file-viewer-content, .history-entry) code .tok-attr {             /* directives like &НаКлиенте */
   color: var(--syn-attr);
   font-weight: 500;
 }
 .msg .bubble code .tok-preproc,
-.file-viewer-content code .tok-preproc {          /* preprocessor like #Если */
+:is(.file-viewer-content, .history-entry) code .tok-preproc {          /* preprocessor like #Если */
   color: var(--syn-preproc);
   font-weight: 600;
 }
 .msg .bubble code .tok-op,
-.file-viewer-content code .tok-op {               /* operators */
+:is(.file-viewer-content, .history-entry) code .tok-op {               /* operators */
   color: var(--syn-op);
 }
 
 /* --- XML --- */
 .msg .bubble code .tok-xml-decl,
-.file-viewer-content code .tok-xml-decl {         /* <?xml version="1.0"?> */
+:is(.file-viewer-content, .history-entry) code .tok-xml-decl {         /* <?xml version="1.0"?> */
   color: var(--syn-xml-decl);
   font-weight: 600;
 }
 .msg .bubble code .tok-xml-pi,
-.file-viewer-content code .tok-xml-pi {           /* <?target data?> */
+:is(.file-viewer-content, .history-entry) code .tok-xml-pi {           /* <?target data?> */
   color: var(--syn-xml-pi);
   font-style: italic;
 }
 .msg .bubble code .tok-xml-tag,
-.file-viewer-content code .tok-xml-tag {          /* <tag>, </tag>, <tag/> */
+:is(.file-viewer-content, .history-entry) code .tok-xml-tag {          /* <tag>, </tag>, <tag/> */
   color: var(--syn-xml-tag);
   font-weight: 600;
 }
 .msg .bubble code .tok-xml-attr,
-.file-viewer-content code .tok-xml-attr {         /* attribute names */
+:is(.file-viewer-content, .history-entry) code .tok-xml-attr {         /* attribute names */
   color: var(--syn-xml-attr);
   font-weight: 400;
 }
 .msg .bubble code .tok-xml-val,
-.file-viewer-content code .tok-xml-val {          /* attribute="value" */
+:is(.file-viewer-content, .history-entry) code .tok-xml-val {          /* attribute="value" */
   color: var(--syn-xml-val);
 }
 .msg .bubble code .tok-xml-entity,
-.file-viewer-content code .tok-xml-entity {       /* &lt;, &amp;, &#123; */
+:is(.file-viewer-content, .history-entry) code .tok-xml-entity {       /* &lt;, &amp;, &#123; */
   color: var(--syn-xml-entity);
   font-weight: 500;
 }
 .msg .bubble code .tok-xml-cdata,
-.file-viewer-content code .tok-xml-cdata {        /* <![CDATA[...]]> */
+:is(.file-viewer-content, .history-entry) code .tok-xml-cdata {        /* <![CDATA[...]]> */
   color: var(--syn-xml-cdata);
   background: var(--syn-xml-cdata-bg);
 }
 .msg .bubble code .tok-xml-doctype,
-.file-viewer-content code .tok-xml-doctype {      /* <!DOCTYPE ...> */
+:is(.file-viewer-content, .history-entry) code .tok-xml-doctype {      /* <!DOCTYPE ...> */
   color: var(--syn-xml-doctype);
   font-style: italic;
 }
